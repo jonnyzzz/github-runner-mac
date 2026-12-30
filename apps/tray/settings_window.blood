@@ -55,7 +55,8 @@ pub fn settings_state() -> SettingsState needs { std.sys.Env, std.sys.Fs, std.sy
     for r in s.repos { repos.push(r.clone()) }
     let mine = my_repos()
     for r in mine { if !repos.contains(r) { repos.push(r.clone()) } }
-    let note = if mine.is_empty() { "Could not list your GitHub repositories (is gh logged in?). Add them by name below." } else { "" }
+    // Without gh, the chosen repositories are still listed; say why only when none is.
+    let note = if mine.is_empty() && s.repos.is_empty() { "Could not list your GitHub repositories (is gh logged in?). Add them by name above." } else { "" }
     let cpus = std.num.parse_u64(command_output(["/usr/sbin/sysctl", "-n", "hw.ncpu"])) ?? 0
     let mem = std.num.parse_u64(command_output(["/usr/sbin/sysctl", "-n", "hw.memsize"])) ?? 0
     let users = std.text.join(s.allowed_users, ", ")

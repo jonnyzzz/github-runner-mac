@@ -1,6 +1,7 @@
 # Builds and UI-tests the Runner Octopus tray app (apps/tray, written in Blood) in a fresh
 # VM on this repository's own runner, and uploads the app bundle and screenshots
-# (screenshot/menu.png is the README's docs/runner-octopus.png). release.yml calls it.
+# (screenshot/menu.png and settings-screenshot/settings.png are the README's
+# docs/runner-octopus.png and docs/settings.png). release.yml calls it.
 name: tray app
 on:
   push:
@@ -68,17 +69,6 @@ jobs:
           screencapture -x -R "$rect" /tmp/menu.png
           screencapture -x /tmp/screen-demo.png
           pkill -x runner-octopus
-      - name: Settings window screenshot
-        run: |
-          # Imported from the demo config.env above (no settings.json yet).
-          rm -f "$HOME/Library/Application Support/Runner Octopus/settings.json"
-          open --env GITHUB_RUNNER_MAC_ROOT="$PWD" -n "apps/tray/build/Runner Octopus.app" --args --settings
-          sleep 10
-          pid="$(pgrep -f 'runner-octopus --settings')"
-          rect="$(swift apps/tray/demo/window-bounds.swift "$pid" 0)"
-          echo "settings bounds: $rect"
-          screencapture -x -R "$rect" /tmp/settings.png
-          pkill -f 'runner-octopus --settings'
       - name: Package
         run: |
           cd apps/tray/build
@@ -97,7 +87,41 @@ jobs:
           name: screenshot
           path: |
             /tmp/screen-demo.png
-            /tmp/settings.png
             /tmp/menu.png
           if-no-files-found: ignore
+          retention-days: 7
+
+  # The Settings window, in a VM of its own: a VM's first screen capture is the only one
+  # without macOS's screen-recording request on top.
+  settings-screenshot:
+    needs: build
+    runs-on: [self-hosted, macOS, tart]
+    timeout-minutes: 15
+    steps:
+      - name: Must run inside a fresh VM
+        run: '[ "$(sysctl -n kern.hv_vmm_present)" = 1 ] || { echo "not a VM"; exit 1; }'
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: runner-octopus
+          path: /tmp/app
+      - name: Settings window screenshot
+        run: |
+          cd /tmp/app && shasum -a 256 -c runner-octopus.zip.sha256 && ditto -x -k runner-octopus.zip /tmp/app && cd -
+          # Demo settings, imported from config.env (no settings.json yet); sized for
+          # this 4-CPU, 16 GB VM so the window shows no warning.
+          printf 'GITHUB_REPOS="jonnyzzz/github-runner-mac jonnyzzz/redvig jonnyzzz/ratchet-ide jonnyzzz/jo-keyring"\nALLOWED_ACTORS=jonnyzzz\nRUNNER_COUNT=1\nVM_CPU=4\nVM_MEMORY_MB=8192\nVM_DISK_GB=120\nNET_MODE=softnet\n' > config.env
+          open --env GITHUB_RUNNER_MAC_ROOT="$PWD" -n "/tmp/app/Runner Octopus.app" --args --settings
+          sleep 10
+          pid="$(pgrep -f 'runner-octopus --settings')"
+          rect="$(swift apps/tray/demo/window-bounds.swift "$pid" 0)"
+          echo "settings bounds: $rect"
+          screencapture -x -R "$rect" /tmp/settings.png
+          pkill -f 'runner-octopus --settings'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: settings-screenshot
+          path: /tmp/settings.png
           retention-days: 7

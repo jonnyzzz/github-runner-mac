@@ -124,10 +124,18 @@ pub fn destroy_vm(name: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, s
 pub fn softnet_ready() -> bool needs { std.sys.Fs, std.sys.Process } {
     for p in ["/opt/homebrew/bin/softnet", "/usr/local/bin/softnet"] {
         if file_exists(p) {
+            // "root -r-sr-xr-x": owned by root, setuid ("s" in the owner's execute place).
             let st = command_output(["/usr/bin/stat", "-L", "-f", "%Su %Sp", p.clone()])
-            return st.starts_with("root ") && st.contains("s")
+            let f = st.split(" ")
+            return (f.get_cloned(0) ?? "") == "root" && setuid_mode(f.get_cloned(1) ?? "")
         }
     }
+    false
+}
+
+/// Whether an `ls -l` mode string has the owner's setuid bit with execute ("s").
+pub fn setuid_mode(mode: str) -> bool {
+    for p in ["-rws", "-r-s", "--ws", "---s"] { if mode.starts_with(p) { return true } }
     false
 }
 
@@ -455,4 +463,9 @@ test "the build history entry of a slot" {
 test "foreign running VMs count against the host limit" {
     let vms = [TartVm { Name: "gh-runner-dev", State: "running", Source: "local" }, TartVm { Name: "ghr-job-1-x", State: "running", Source: "local" }, TartVm { Name: "gh-runner-golden", State: "stopped", Source: "local" }]
     assert foreign_running(vms) == 1
+}
+
+test "setuid mode strings" {
+    assert setuid_mode("-r-sr-xr-x") && setuid_mode("-rwsr-xr-x")
+    assert !setuid_mode("-rwxr-xr-x") && !setuid_mode("-rwSr-xr-x") && !setuid_mode("")
 }
