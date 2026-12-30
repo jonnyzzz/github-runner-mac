@@ -1,0 +1,458 @@
+/// The dispatcher: `runner-octopus --serve`, a child process of the menu bar app.
+///
+/// It polls the repositories for queued jobs this runner may take (github.blood) and,
+/// for each, starts a slot: bin/run-once.sh, which runs that one job in a fresh Tart VM
+/// and deletes the VM. Job code never runs on this Mac: the Actions runner exists only
+/// inside the VMs.
+///
+/// The app talks to it through files in logs/:
+///   serve.lock   held (flock) while a dispatcher runs: one per checkout
+///   drain        start no new VMs; exit once the running slots are done
+///   stop         stop now: end every slot (GitHub is told), then exit
+///   serve.error  why the last dispatcher could not start
+///   journal.log  what the dispatcher and its slots did
+namespace tray
+
+/// Seconds between GitHub polls, and between control-file checks.
+priv const POLL_SECS: i64 = 20
+priv const TICK_SECS: i64 = 2
+/// Fork-PR gate and stale-registration sweep.
+priv const MAINTENANCE_SECS: i64 = 600
+/// Apple allows 2 macOS VMs per Mac.
+priv const HOST_VM_LIMIT: u64 = 2
+pub const GOLDEN_VM: str = "gh-runner-golden"
+priv const SOFTNET_SETUP: str = "sudo chown root \"$(readlink -f \"$(command -v softnet)\")\" && sudo chmod u+s \"$(readlink -f \"$(command -v softnet)\")\""
+
+/// A slot: one run-once.sh and the job VM it owns.
+pub struct Slot {
+    pub n: u64
+    pub repo: str
+    pub started: i64
+    pub child: std.sys.IoChild
+}
+
+pub fn logs_dir() -> str needs { std.sys.Env, std.sys.Fs } { "${root_dir()}/logs" }
+
+pub fn now_secs() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }
+
+/// "YYYY-MM-DD HH:MM:SS" in local time.
+pub fn local_stamp(secs: i64) -> str needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: secs * 1_000_000_000 }
+    let dt = std.time.local(t) catch { std.sys.IoError { .. } => std.time.at_offset(t, 0) }
+    std.time.format_civil(dt, "%Y-%m-%d %H:%M:%S")
+}
+
+/// Appends a line to logs/journal.log.
+pub fn journal(tag: str, msg: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let line = "${local_stamp(now_secs())} [$tag] $msg\n"
+    let fd = std.sys.Fs.open("${logs_dir()}/journal.log", .Append) catch { std.sys.IoError { .. } => return }
+    let _ = std.sys.Fs.write_all(fd, std.bytes.of_str(line)) catch { std.sys.IoError { .. } => () }
+    let _ = std.sys.Fs.close(fd) catch { std.sys.IoError { .. } => () }
+}
+
+pub fn join(xs: [str], sep: str) -> str {
+    let out = ""
+    for i in 0..xs.len() {
+        if i > 0 { out.push(sep) }
+        out.push(xs[i])
+    }
+    out
+}
+
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+pub fn remove_file(path: str) needs { std.sys.Fs } { let _ = std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => () } }
+
+pub fn touch(path: str) needs { std.sys.Fs } { let _ = std.sys.write_text(path, "") catch { std.sys.IoError { .. } => () } }
+
+pub fn read_or_empty(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => ""
+        std.Malformed { .. } => ""
+    }
+}
+
+/// Whether a command exits 0.
+pub fn succeeds(argv: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(argv.get_cloned(0) ?? "false")
+    let rest: Vec<str> = []
+    for i in 1..argv.len() { rest.push(argv[i].clone()) }
+    cmd.args = rest
+    cmd.timeout_ns = 60_000_000_000u64
+    let ok = try { let _ = std.sys.Process.run(cmd)?; true } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+    ok
+}
+
+// ---- tart ---------------------------------------------------------------------------
+
+@derive(std.Json) pub struct TartVm { pub Name: str, pub State: str, pub Source: str }
+
+pub fn tart_path() -> str needs { std.sys.Fs } {
+    for p in ["/opt/homebrew/bin/tart", "/usr/local/bin/tart"] {
+        if file_exists(p) { return p.clone() }
+    }
+    "tart"
+}
+
+pub fn tart_vms() -> Vec<TartVm> needs { std.sys.Fs, std.sys.Process } {
+    let text = command_output([tart_path(), "list", "--format", "json"])
+    std.json.decode<Vec<TartVm>>(text) catch { std.json.Bad { .. } => [] }
+}
+
+/// Running VMs this dispatcher doesn't own (e.g. bin/dev-vm.sh): they count against
+/// Apple's limit of 2.
+pub fn foreign_running(vms: [TartVm]) -> u64 {
+    let n: u64 = 0
+    for v in vms { if v.State == "running" && !v.Name.starts_with(JOB_VM_PREFIX) { n += 1 } }
+    n
+}
+
+/// Stops and deletes a job VM. Only names in our namespace.
+pub fn destroy_vm(name: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !name.starts_with(JOB_VM_PREFIX) { return }
+    let tart = tart_path()
+    let _ = command_output([tart.clone(), "stop", "--timeout", "10", name.clone()])
+    let _ = command_output([tart.clone(), "delete", name.clone()])
+    journal("dispatcher", "Removed stale VM $name")
+}
+
+/// Tart starts softnet (a packet filter) as root through its setuid bit; a Homebrew
+/// upgrade resets it.
+pub fn softnet_ready() -> bool needs { std.sys.Fs, std.sys.Process } {
+    for p in ["/opt/homebrew/bin/softnet", "/usr/local/bin/softnet"] {
+        if file_exists(p) {
+            let st = command_output(["/usr/bin/stat", "-L", "-f", "%Su %Sp", p.clone()])
+            return st.starts_with("root ") && st.contains("s")
+        }
+    }
+    false
+}
+
+// ---- slots ----------------------------------------------------------------------------
+
+/// What a slot's run-once.sh wrote: logs/slot-N.state is "repo TAB vm TAB since TAB
+/// runner-name"; logs/slot-N.current links to the runner's log.
+pub struct SlotView { pub runner: str, pub job_started: bool, pub job_done: bool }
+
+pub fn slot_view(logs: str, n: u64) -> SlotView needs { std.sys.Fs } {
+    let state = read_or_empty("$logs/slot-$n.state")
+    let fields = state.trim().split("\t")
+    let log = read_or_empty("$logs/slot-$n.current")
+    SlotView { runner: fields.get_cloned(3) ?? "", job_started: log.contains("Running job"), job_done: log.contains("completed with result") }
+}
+
+/// Slots for a repository that account for one of the jobs the census lists as queued:
+/// the runner waits for a job, or took one the census doesn't show it on (GitHub lists a
+/// job as queued for a few seconds after a runner took it). A slot whose runner the
+/// census shows on a job, or whose single-use runner is done, accounts for nothing.
+pub fn pending(views: [SlotView], census: Census) -> u64 {
+    let n: u64 = 0
+    for v in views {
+        if v.job_done { continue }
+        if v.job_started && !v.runner.is_empty() && has(census.taken, v.runner) { continue }
+        n += 1
+    }
+    n
+}
+
+pub fn free_slot(slots: [Slot], count: u64, foreign: u64) -> Option<u64> {
+    if slots.len() + foreign >= HOST_VM_LIMIT { return .None }
+    for n in 1..(count + 1) {
+        let used = false
+        for s in slots { if s.n == n { used = true } }
+        if !used { return .Some(n) }
+    }
+    .None
+}
+
+@derive(std.Json) pub struct HistoryEntry {
+    pub repo: str = ""
+    pub vm: str = ""
+    pub result: str = ""
+    pub run_id: str = ""
+    pub url: str = ""
+    pub workflow: str = ""
+    pub job: str = ""
+    pub started: i64 = 0
+}
+
+/// The build history line run-once.sh wrote for slot N's VM started at or after `since`.
+pub fn history_for(text: str, n: u64, since: i64) -> Option<HistoryEntry> {
+    let prefix = "$JOB_VM_PREFIX$n-"
+    let lines = text.lines()
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let e = std.json.decode<HistoryEntry>(lines[i]) catch { std.json.Bad { .. } => continue }
+        if e.vm.starts_with(prefix) && e.started + 5 >= since { return .Some(e) }
+    }
+    .None
+}
+
+fn spawn_slot(root: str, n: u64, repo: str, fork_ok: bool) -> Option<std.sys.IoChild> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command("/bin/bash")
+    cmd.args = ["$root/bin/run-once.sh", "$n", repo.clone(), if fork_ok { "true" } else { "false" }]
+    cmd.cwd = root.clone()
+    cmd.env = .Some([
+        "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "HOME=${std.sys.Env.var("HOME") ?? ""}",
+        "USER=${std.sys.Env.var("USER") ?? ""}",
+        "LANG=en_US.UTF-8",
+    ])
+    let log = "$root/logs/journal.log"
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: log, append: true }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: false }
+    let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => return .None }
+    .Some(move child)
+}
+
+/// Disposes of the (by then empty) slot list; a slot still in it is killed.
+fn end_slots(move slots: Vec<Slot>) needs { std.sys.Process } {
+    std.Vec.drain_with(move slots, |move sl| {
+        let Slot { child, .. } = move sl
+        child.abort()
+    })
+}
+
+/// Asks run-once.sh to stop (SIGTERM: it deletes the VM and records the build).
+fn term(pid: u32) needs { std.sys.Process } { let _ = command_output(["/bin/kill", "-TERM", "$pid"]) }
+
+// ---- GitHub side of a lost job -----------------------------------------------------------
+
+@derive(std.Json) pub struct GhRunInfo { pub head_sha: str, pub status: str, pub html_url: str = "" }
+
+/// A job that started but never finished on its VM (the VM died, or the runner was
+/// stopped): GitHub would show it running for ~10 minutes more. Cancel its run and say
+/// why on the commit.
+pub fn tell_github(gh: Gh, e: HistoryEntry, why: str) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let job = if e.job.is_empty() { "a job" } else { "job \"${e.job}\"" }
+    let ok = try {
+        let run: GhRunInfo = decode_or(gh_get(gh, "/repos/${e.repo}/actions/runs/${e.run_id}")?, "run ${e.run_id}")?
+        if run.status != "completed" { let _ = gh_post(gh, "/repos/${e.repo}/actions/runs/${e.run_id}/cancel", "")? }
+        // GitHub takes at most 140 characters.
+        let text = "macOS VM: $why during $job; the run was cancelled. Re-run it."
+        let desc = if text.len() > 140 { "macOS VM: $why during a job; the run was cancelled. Re-run it." } else { text }
+        let body = std.json.encode(StatusBody { state: "error", context: "Runner Octopus", description: desc, target_url: e.url.clone() })
+        let _ = gh_post(gh, "/repos/${e.repo}/statuses/${run.head_sha}", body)?
+        true
+    } catch { GhError { what } => { journal("dispatcher", "[${e.repo}] Could not report the lost job of run ${e.run_id}: $what"); false } }
+    if ok { journal("dispatcher", "[${e.repo}] Run ${e.run_id}: $why during $job; cancelled the run and posted a commit status") }
+}
+
+@derive(std.Json) priv struct StatusBody { state: str, context: str, description: str, target_url: str }
+
+// ---- the loop -------------------------------------------------------------------------
+
+/// Why the dispatcher can't run, or "".
+pub fn preflight(s: Settings) -> str needs { std.sys.Fs, std.sys.Process } {
+    if s.repos.is_empty() { return "No repositories selected (Settings…)" }
+    if s.allowed_users.is_empty() { return "No allowed users (Settings…)" }
+    if s.vm_count < 1 || s.vm_count > 2 { return "VMs must be 1 or 2 (Settings…)" }
+    if command_output([tart_path(), "--version"]).is_empty() { return "Tart is not installed: brew install cirruslabs/cli/tart" }
+    let golden = false
+    for v in tart_vms() { if v.Name == GOLDEN_VM { golden = true } }
+    if !golden { return "The golden VM $GOLDEN_VM is missing: run bin/prepare-golden.sh" }
+    if s.network == "softnet" && !softnet_ready() { return "softnet is not setuid root (a Homebrew upgrade resets it). Run once in Terminal: $SOFTNET_SETUP" }
+    ""
+}
+
+pub fn serve_main(parent: u32) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let root = root_dir()
+    if root.is_empty() { return 1u8 }
+    let logs = "$root/logs"
+    let _ = std.sys.Fs.make_dir_all(logs) catch { std.sys.IoError { .. } => () }
+    let lock = std.sys.Fs.try_lock_path("$logs/serve.lock") catch { std.sys.IoError { .. } => .None }
+    let held = match move lock {
+        .Some(l) => l
+        .None => { journal("dispatcher", "Another dispatcher runs for this checkout"); return 1u8 }
+    }
+    remove_file("$logs/serve.error")
+    let s = load_settings()
+    let problem = preflight(s)
+    let gh = if problem.is_empty() {
+        gh_connect() catch { GhError { what } => { let _ = std.sys.write_text("$logs/serve.error", what.clone()) catch { std.sys.IoError { .. } => () }; journal("dispatcher", what); held.release(); return 1u8 } }
+    } else {
+        let _ = std.sys.write_text("$logs/serve.error", problem.clone()) catch { std.sys.IoError { .. } => () }
+        journal("dispatcher", "Not starting: $problem")
+        held.release()
+        return 1u8
+    }
+    let _ = std.sys.write_text("$logs/serve.pid", "${std.os.current_pid()}") catch { std.sys.IoError { .. } => () }
+    let rc = run_loop(root, s, gh, parent)
+    remove_file("$logs/serve.pid")
+    held.release()
+    rc
+}
+
+fn run_loop(root: str, s: Settings, gh: Gh, parent: u32) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let logs = "$root/logs"
+    let host = command_output(["/usr/sbin/scutil", "--get", "LocalHostName"])
+    let runner_prefix = "$RUNNER_NAME_PREFIX-$host-"
+
+    // Leftovers of a crash or reboot: job VMs, slot files, offline registrations.
+    for v in tart_vms() { if v.Source == "local" && v.Name.starts_with(JOB_VM_PREFIX) { destroy_vm(v.Name) } }
+    for n in 1..3 { remove_file("$logs/slot-$n.state"); remove_file("$logs/slot-$n.current"); remove_file("$logs/slot-$n.url") }
+    remove_file("$logs/drain")
+    remove_file("$logs/stop")
+
+    let fork_ok: Vec<bool> = []
+    let slots: Vec<Slot> = []
+    let last_maintenance: i64 = 0
+    let last_poll: i64 = 0
+    let draining = false
+
+    journal("dispatcher", "Serving: ${join(s.repos, " ")} | users: ${join(s.allowed_users, " ")} | VMs: ${s.vm_count} x ${s.vm_cpu} CPU, ${s.vm_memory_gb} GB | net: ${s.network}")
+    loop {
+        let now = now_secs()
+
+        // Stop now: end every slot; run-once.sh deletes its VM and records the build.
+        if file_exists("$logs/stop") {
+            journal("dispatcher", "Stopping now: ending ${slots.len()} slot(s)")
+            for sl in slots { term(sl.child.pid()) }
+            while !slots.is_empty() {
+                let sl = slots.pop() ?? break
+                let _ = sl.child.wait_within(120_000_000_000u64) catch { std.sys.IoError { .. } => .None }
+                finish_slot(gh, logs, move sl, "the runner on the Mac was stopped")
+            }
+            remove_file("$logs/stop")
+            journal("dispatcher", "Stopped")
+            end_slots(move slots)
+            return 0u8
+        }
+        if !draining && (file_exists("$logs/drain") || (parent > 0 && !succeeds(["/bin/kill", "-0", "$parent"]))) {
+            draining = true
+            journal("dispatcher", "Draining: no new jobs; exiting once ${slots.len()} slot(s) finish")
+        }
+
+        // Reap finished slots.
+        let i = slots.len()
+        while i > 0 {
+            i -= 1
+            let done = slots[i].child.try_wait() catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+            if done.is_some() {
+                let sl = try { slots.remove(i)? } catch { std.NotFound { .. } => continue }
+                finish_slot(gh, logs, move sl, "the VM was lost")
+            }
+        }
+        if draining && slots.is_empty() {
+            remove_file("$logs/drain")
+            journal("dispatcher", "Drained; exiting")
+            end_slots(move slots)
+            return 0u8
+        }
+
+        if now - last_maintenance >= MAINTENANCE_SECS {
+            fork_ok = []
+            let gate: Vec<str> = []
+            for r in s.repos {
+                let ok = fork_prs_verified(gh, r, s.allowed_users)
+                fork_ok.push(ok)
+                gate.push("$r=$ok")
+                let stale = stale_runners(gh, r, runner_prefix) catch { GhError { .. } => [] }
+                for x in stale {
+                    let _ = delete_runner(gh, r, x.id) catch { GhError { .. } => () }
+                    journal("dispatcher", "[$r] Removed stale runner registration ${x.id}")
+                }
+            }
+            journal("dispatcher", "Fork PRs served (approval gate verified): ${join(gate, " ")}")
+            last_maintenance = now
+        }
+
+        if !draining && now - last_poll >= POLL_SECS {
+            last_poll = now
+            dispatch(root, s, gh, fork_ok, mut slots)
+        }
+        std.time.sleep(std.time.seconds(TICK_SECS))
+    }
+    end_slots(move slots)
+    0u8
+}
+
+fn dispatch(root: str, s: Settings, gh: Gh, fork_ok: [bool], mut slots: Vec<Slot>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let logs = "$root/logs"
+    let foreign = foreign_running(tart_vms())
+    for ri in 0..s.repos.len() {
+        let repo = s.repos[ri].clone()
+        let fok = ri < fork_ok.len() && fork_ok[ri]
+        // Poll a repository when a VM could start, or when one of its slots runs a job
+        // the menu has no link to yet.
+        let unlinked = false
+        for sl in slots {
+            if sl.repo == repo && !file_exists("$logs/slot-${sl.n}.url") && slot_view(logs, sl.n).job_started { unlinked = true }
+        }
+        if free_slot(slots, s.vm_count, foreign).is_none() && !unlinked { continue }
+        let census = job_census(gh, repo, s.allowed_users, fok) catch {
+            GhError { what } => { journal("dispatcher", "[$repo] Polling failed: $what"); continue }
+        }
+        let views: Vec<SlotView> = []
+        for sl in slots {
+            if sl.repo != repo { continue }
+            let v = slot_view(logs, sl.n)
+            // The job's page, for the menu: from the same answer that shows our runner on it.
+            for k in 0..census.taken.len() {
+                if !v.runner.is_empty() && census.taken[k] == v.runner {
+                    let url = census.taken_urls.get_cloned(k) ?? ""
+                    if !url.is_empty() && !file_exists("$logs/slot-${sl.n}.url") {
+                        let _ = std.sys.write_text("$logs/slot-${sl.n}.url", url) catch { std.sys.IoError { .. } => () }
+                    }
+                }
+            }
+            views.push(move v)
+        }
+        let busy = pending(views, census)
+        let need = if census.queued.len() > busy { census.queued.len() - busy } else { 0u64 }
+        while need > 0 {
+            let n = free_slot(slots, s.vm_count, foreign) ?? break
+            let ids: Vec<str> = []
+            for q in census.queued { ids.push("$q") }
+            journal("dispatcher", "[$repo] Queued job(s) ${join(ids, " ")} (minus $busy pending) -> slot $n")
+            let child = spawn_slot(root, n, repo, fok) ?? { journal("dispatcher", "[$repo] Could not start slot $n"); break }
+            slots.push(Slot { n, repo: repo.clone(), started: now_secs(), child: move child })
+            need -= 1
+        }
+    }
+}
+
+/// After a slot's run-once.sh exited: a job that started but never finished is reported
+/// to GitHub.
+fn finish_slot(gh: Gh, logs: str, move sl: Slot, why: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let Slot { n, repo, started, child } = move sl
+    let code = match child.wait() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown } {
+        .Code { code } => "$code"
+        .Signal { number } => "signal $number"
+        .Unknown => "?"
+    }
+    remove_file("$logs/slot-$n.url")
+    journal("dispatcher", "Slot $n ($repo) finished, rc=$code")
+    if history_for(read_or_empty("$logs/history.jsonl"), n, started) is .Some(e) {
+        if e.result == "Interrupted" && !e.run_id.is_empty() { tell_github(gh, e, why) }
+    }
+}
+
+test "pending: waiting and just-assigned slots count; slots the API shows on a job don't" {
+    let c = Census { queued: [10, 11], taken: ["ghr-m-1-a"] }
+    let waiting = SlotView { runner: "ghr-m-2-b", job_started: false, job_done: false }
+    let assigned_api_lags = SlotView { runner: "ghr-m-2-b", job_started: true, job_done: false }
+    let assigned = SlotView { runner: "ghr-m-1-a", job_started: true, job_done: false }
+    let done = SlotView { runner: "ghr-m-1-a", job_started: true, job_done: true }
+    assert pending([waiting], c) == 1
+    assert pending([assigned_api_lags], c) == 1
+    assert pending([assigned], c) == 0
+    assert pending([done], c) == 0
+    assert pending([], c) == 0
+}
+
+test "the build history entry of a slot" {
+    let text = "{\"repo\":\"a/b\",\"vm\":\"ghr-job-1-x\",\"result\":\"Succeeded\",\"run_id\":\"5\",\"started\":100}\n{\"repo\":\"a/b\",\"vm\":\"ghr-job-2-y\",\"result\":\"Interrupted\",\"run_id\":\"6\",\"started\":200}\nnot json\n"
+    let e = history_for(text, 2, 199) ?? HistoryEntry {}
+    assert e.run_id == "6" && e.result == "Interrupted"
+    assert history_for(text, 1, 300).is_none()
+    assert history_for(text, 1, 100).is_some()
+}
+
+test "foreign running VMs count against the host limit" {
+    let vms = [TartVm { Name: "gh-runner-dev", State: "running", Source: "local" }, TartVm { Name: "ghr-job-1-x", State: "running", Source: "local" }, TartVm { Name: "gh-runner-golden", State: "stopped", Source: "local" }]
+    assert foreign_running(vms) == 1
+}

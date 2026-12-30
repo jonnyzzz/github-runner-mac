@@ -1,12 +1,14 @@
 /// Runner Octopus: the menu bar app of github-runner-mac.
 ///
-/// A blood-red octopus in the menu bar. Its menu shows what the runner is doing and the
-/// recent builds, starts and stops the runner, and turns "Start at login" on and off.
-/// All logic lives in `bin/ctl.sh`: the app renders the menu that `ctl.sh menu` prints,
-/// runs `ctl.sh do TAG` for a click, and shows the status icon `ctl.sh badge` names.
+/// A blood-red octopus in the menu bar. Running the app runs the runner: it starts the
+/// dispatcher (`runner-octopus --serve`, serve.blood) as its child and keeps it running.
+/// The menu shows what the runner is doing, links to the running and recent builds,
+/// starts and stops the runner, opens Settings (`--settings`) and sets "Start at login"
+/// (a login item, SMAppService). The menu text comes from `bin/ctl.sh menu` for now.
 ///
 /// The app keeps no state of its own. AppKit holds the objects; every callback reads
-/// what it needs from its arguments (the menu, the clicked item, the timer).
+/// what it needs from its arguments (the menu, the clicked item, the timer) and from
+/// the files the dispatcher shares (control.blood).
 namespace tray
 
 /// An Objective-C object pointer. The app is long-lived: objects it keeps (status item,
@@ -19,7 +21,12 @@ priv const NS_UTF8_STRING_ENCODING: u64 = 4u64
 priv const NS_VARIABLE_STATUS_ITEM_LENGTH: f64 = -1.0
 priv const NS_APPLICATION_ACTIVATION_POLICY_ACCESSORY: i64 = 1
 priv const NS_CONTROL_STATE_ON: i64 = 1
+priv const TAG_RUNNER: i64 = 1
+priv const TAG_LOGIN: i64 = 3
 priv const TAG_SETTINGS: i64 = 5
+priv const SM_STATUS_ENABLED: i64 = 1
+priv const NS_ALERT_FIRST_BUTTON: i64 = 1000
+priv const NS_ALERT_SECOND_BUTTON: i64 = 1001
 priv const TAG_QUIT: i64 = 9
 priv const TAG_LINK: i64 = 1000
 
@@ -35,6 +42,8 @@ priv extern service Cocoa {
     @objc_class("NSWorkspace") fn ns_workspace() -> objc.ObjcClass
     @objc_class("NSTimer") fn ns_timer() -> objc.ObjcClass
     @objc_class("NSBundle") fn ns_bundle() -> objc.ObjcClass
+    @objc_class("NSAlert") fn ns_alert() -> objc.ObjcClass
+    @objc_class("SMAppService") fn sm_app_service() -> objc.ObjcClass
 
     @objc("alloc") fn alloc(cls: objc.ObjcClass) -> Obj
     @objc("new") fn new(cls: objc.ObjcClass) -> Obj
@@ -63,6 +72,7 @@ priv extern service Cocoa {
     @objc("setAutoenablesItems:") fn set_autoenables_items(menu: Obj, on: bool)
     @objc("removeAllItems") fn remove_all_items(menu: Obj)
     @objc("addItem:") fn add_item(menu: Obj, item: Obj)
+    @objc("setSubmenu:") fn set_submenu(item: Obj, menu: Obj)
     @objc("separatorItem") fn separator_item(cls: objc.ObjcClass) -> Obj
     @objc("initWithTitle:action:keyEquivalent:") fn item_init(item: Obj, title: Obj, action: objc.ObjcSel, key: Obj) -> Obj
     @objc("setTarget:") fn set_target(item: Obj, target: std.ffi.Ptr<u8>)
@@ -83,6 +93,18 @@ priv extern service Cocoa {
     @objc("userInfo") fn user_info(timer: Obj) -> Obj
     @objc("fire") fn fire(timer: Obj)
     @objc("performClick:") fn perform_click(button: Obj, sender: Obj)
+
+    @objc("activateIgnoringOtherApps:") fn activate(app: Obj, on: bool)
+    @objc("setMessageText:") fn set_message_text(alert: Obj, s: Obj)
+    @objc("setInformativeText:") fn set_informative_text(alert: Obj, s: Obj)
+    @objc("addButtonWithTitle:") fn add_button(alert: Obj, title: Obj) -> Obj
+    @objc("runModal") fn run_modal(alert: Obj) -> i64
+
+    @objc("mainAppService") fn main_app_service(cls: objc.ObjcClass) -> Obj
+    @objc("status") fn sm_status(svc: Obj) -> i64
+    // The NSError** out-parameter is passed as nil: failures show in `status`.
+    @objc("registerAndReturnError:") fn sm_register(svc: Obj, err: Option<Obj>) -> bool
+    @objc("unregisterAndReturnError:") fn sm_unregister(svc: Obj, err: Option<Obj>) -> bool
 
     @objc("mainBundle") fn main_bundle(cls: objc.ObjcClass) -> Obj
     @objc("pathForResource:ofType:") fn path_for_resource(bundle: Obj, name: Obj, ext: Obj) -> Option<Obj>
@@ -154,12 +176,27 @@ priv fn build_menu(menu: Obj, target: std.ffi.Ptr<u8>) needs { Cocoa, objc.Runti
     if lines.is_empty() {
         add_title(menu, "Runner Octopus: cannot reach bin/ctl.sh", empty)
     }
+    // "submenu TAB title" starts a submenu; "end" goes back to the top menu.
+    let cur = menu
     for line in lines {
         let f = line.split("\t")
         let kind = f.get_cloned(0u64) ?? ""
         match kind {
-            "sep" => Cocoa.add_item(menu, Cocoa.separator_item(Cocoa.ns_menu_item()))
-            "title" => add_title(menu, f.get_cloned(1u64) ?? "", empty)
+            "submenu" => {
+                let title = ns_str(f.get_cloned(1u64) ?? "")
+                let item = Cocoa.item_init(Cocoa.alloc(Cocoa.ns_menu_item()), title, sel("noop:"), empty)
+                Cocoa.release(title)
+                let sub = Cocoa.new(Cocoa.ns_menu())
+                Cocoa.set_autoenables_items(sub, false)
+                Cocoa.set_submenu(item, sub)
+                Cocoa.add_item(menu, item)
+                Cocoa.release(item)
+                Cocoa.release(sub)
+                cur = sub
+            }
+            "end" => { cur = menu }
+            "sep" => Cocoa.add_item(cur, Cocoa.separator_item(Cocoa.ns_menu_item()))
+            "title" => add_title(cur, f.get_cloned(1u64) ?? "", empty)
             "action" => {
                 let tag = std.num.parse_i64(f.get_cloned(1u64) ?? "0") catch {
                     std.Malformed { .. } => 0
@@ -170,8 +207,9 @@ priv fn build_menu(menu: Obj, target: std.ffi.Ptr<u8>) needs { Cocoa, objc.Runti
                 Cocoa.release(title)
                 Cocoa.set_target(item, target)
                 Cocoa.set_tag(item, tag)
-                if (f.get_cloned(3u64) ?? "0") == "1" { Cocoa.set_state(item, NS_CONTROL_STATE_ON) }
-                Cocoa.add_item(menu, item)
+                let checked = if tag == TAG_LOGIN { login_enabled() } else { (f.get_cloned(3u64) ?? "0") == "1" }
+                if checked { Cocoa.set_state(item, NS_CONTROL_STATE_ON) }
+                Cocoa.add_item(cur, item)
                 Cocoa.release(item)
             }
             "link" => {
@@ -183,7 +221,7 @@ priv fn build_menu(menu: Obj, target: std.ffi.Ptr<u8>) needs { Cocoa, objc.Runti
                 Cocoa.release(url)
                 Cocoa.set_target(item, target)
                 Cocoa.set_tag(item, TAG_LINK)
-                Cocoa.add_item(menu, item)
+                Cocoa.add_item(cur, item)
                 Cocoa.release(item)
             }
             _ => {}
@@ -229,8 +267,11 @@ pub fn act(this: std.ffi.Ptr<u8>, cmd: objc.ObjcSel, sender: Obj) {
     provide { Cocoa, objc.Runtime, std.sys.Host } {
         let tag = Cocoa.tag(sender)
         if tag == TAG_QUIT {
-            let app = Cocoa.shared_application(Cocoa.ns_application())
-            Cocoa.terminate(app, sender)
+            quit(sender)
+        } else if tag == TAG_RUNNER {
+            if serve_pid() == 0 && !runner_wanted_and_starting() { runner_on() } else { stop_runner() }
+        } else if tag == TAG_LOGIN {
+            set_login(!login_enabled())
         } else if tag == TAG_SETTINGS {
             open_settings()
         } else if tag == TAG_LINK {
@@ -245,12 +286,102 @@ pub fn act(this: std.ffi.Ptr<u8>, cmd: objc.ObjcSel, sender: Obj) {
     }
 }
 
-/// `- (void)tick:(NSTimer *)timer`: refreshes the badge; the timer's userInfo is the status item.
+/// `- (void)tick:(NSTimer *)timer`: keeps the dispatcher running and refreshes the badge;
+/// the timer's userInfo is the status item. Ends the app once a "Quit when the jobs
+/// finish" has drained the dispatcher.
 @c_fn("tray_tick")
 pub fn tick(this: std.ffi.Ptr<u8>, cmd: objc.ObjcSel, timer: Obj) {
     provide { Cocoa, std.sys.Host } {
+        let _ = migrate_old_agents()
+        if file_exists("${logs_dir()}/quit-pending") {
+            if serve_pid() == 0 {
+                remove_file("${logs_dir()}/quit-pending")
+                Cocoa.terminate(Cocoa.shared_application(Cocoa.ns_application()), timer)
+            }
+        } else {
+            keep_serving()
+        }
         update_badge(Cocoa.user_info(timer))
     }
+}
+
+// ---- runner, quit, login --------------------------------------------------------------
+
+/// The runner is on but its dispatcher is between restarts (e.g. after Settings).
+priv fn runner_wanted_and_starting() -> bool needs { std.sys.Env, std.sys.Fs } {
+    runner_wanted() && !file_exists("${logs_dir()}/serve.error")
+}
+
+/// A three-button alert: 0 first, 1 second, 2 cancel (last).
+priv fn ask(message: str, info: str, first: str, second: str) -> u64 needs { Cocoa } {
+    let app = Cocoa.shared_application(Cocoa.ns_application())
+    Cocoa.activate(app, true)
+    let alert = Cocoa.init(Cocoa.alloc(Cocoa.ns_alert()))
+    let m = ns_str(message)
+    let i = ns_str(info)
+    Cocoa.set_message_text(alert, m)
+    Cocoa.set_informative_text(alert, i)
+    Cocoa.release(m)
+    Cocoa.release(i)
+    for t in [first.clone(), second.clone(), "Cancel"] {
+        let s = ns_str(t)
+        let _ = Cocoa.add_button(alert, s)
+        Cocoa.release(s)
+    }
+    let r = Cocoa.run_modal(alert)
+    Cocoa.release(alert)
+    if r == NS_ALERT_FIRST_BUTTON { 0u64 } else if r == NS_ALERT_SECOND_BUTTON { 1u64 } else { 2u64 }
+}
+
+priv fn jobs_text(n: u64) -> str { if n == 1 { "1 job is" } else { "$n jobs are" } }
+
+/// Stop runner: with jobs running, asks whether to let them finish or end them now.
+priv fn stop_runner() needs { Cocoa, std.sys.Env, std.sys.Fs } {
+    let busy = busy_slots()
+    if busy == 0 { runner_off(true); return }
+    let info = "Ending them now cancels their workflow runs on GitHub, with a note on the commit."
+    match ask("${jobs_text(busy)} running on this Mac", info, "Stop when they finish", "Stop now") {
+        0 => runner_off(false)
+        1 => runner_off(true)
+        _ => ()
+    }
+}
+
+/// Quit: the runner stops with the app. With jobs running, asks first; the app stays
+/// (and its menu says so) until a drain is done.
+priv fn quit(sender: Obj) needs { Cocoa, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let app = Cocoa.shared_application(Cocoa.ns_application())
+    let logs = logs_dir()
+    let busy = busy_slots()
+    if busy == 0 || serve_pid() == 0 {
+        if serve_pid() != 0 { touch("$logs/stop") }
+        Cocoa.terminate(app, sender)
+        return
+    }
+    let info = "Runner Octopus runs the runner: it stops when the app quits. Ending the jobs now cancels their workflow runs on GitHub, with a note on the commit."
+    match ask("${jobs_text(busy)} running on this Mac", info, "Quit when they finish", "Quit now") {
+        0 => { touch("$logs/drain"); touch("$logs/quit-pending") }
+        1 => { touch("$logs/stop"); touch("$logs/quit-pending") }
+        _ => ()
+    }
+}
+
+priv fn login_enabled() -> bool needs { Cocoa } {
+    Cocoa.sm_status(Cocoa.main_app_service(Cocoa.sm_app_service())) == SM_STATUS_ENABLED
+}
+
+priv fn set_login(on: bool) needs { Cocoa } {
+    let svc = Cocoa.main_app_service(Cocoa.sm_app_service())
+    let _ = if on { Cocoa.sm_register(svc, .None) } else { Cocoa.sm_unregister(svc, .None) }
+}
+
+/// First launch (or the first after the LaunchAgent era): "Start at login" on.
+priv fn setup_login(had_launch_agent: bool) needs { Cocoa, std.sys.Env, std.sys.Fs } {
+    let marker = "${settings_dir()}/login-configured"
+    if file_exists(marker) && !had_launch_agent { return }
+    let _ = std.sys.Fs.make_dir_all(settings_dir()) catch { std.sys.IoError { .. } => () }
+    set_login(true)
+    touch(marker)
 }
 
 // ---- main -----------------------------------------------------------------------
@@ -289,11 +420,18 @@ priv fn load_icon(file: str) -> Option<Obj> needs { Cocoa, std.sys.Env, std.sys.
 }
 
 pub fn main() -> u8 {
-    let settings = provide { std.sys.Host } { std.os.args().contains("--settings") }
-    if settings {
+    let args = provide { std.sys.Host } { std.os.args() }
+    if args.contains("--settings") {
         return provide { std.sys.Host, ui.WindowHost } { settings_main() }
     }
+    if args.contains("--serve") {
+        let parent = std.num.parse_u32(args.get_cloned(1) ?? "0") ?? 0u32
+        return provide { tls.awslc.Sys, tls.awslc.Live, http.Client.Host } { serve_main(parent) }
+    }
     provide { Cocoa, objc.Runtime, std.sys.Host } {
+        remove_file("${logs_dir()}/quit-pending")
+        setup_login(migrate_old_agents())
+
         let app = Cocoa.shared_application(Cocoa.ns_application())
         let _ = Cocoa.set_activation_policy(app, NS_APPLICATION_ACTIVATION_POLICY_ACCESSORY)
 

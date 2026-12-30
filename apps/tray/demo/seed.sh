@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Puts a checkout into a "service on, one job running, recent builds" state, so the
 # Runner Octopus menu can be screenshotted for the README. CI-only: it refuses to run
-# outside a VM because it installs a stand-in LaunchAgent under the service's label.
+# outside a VM because it starts a stand-in for the dispatcher.
 #
 #   apps/tray/demo/seed.sh ROOT     ROOT: checkout that the tray app is pointed at
 set -euo pipefail
@@ -20,17 +20,10 @@ vm=ghr-job-1-demo
 printf 'jonnyzzz/redvig\t%s\t%s\n' "$vm" $(( now - 725 )) >"$logs/slot-1.state"
 printf '2026-12-30 20:21:42Z: Listening for Jobs\n2026-12-30 20:21:44Z: Running job: cli (aarch64-apple-darwin)\n' >"$logs/$vm.runner.log"
 
-# "Service on": a stand-in agent under the dispatcher's label; "Start at login": checked.
-label=dev.github-runner-mac.dispatcher
-plist="$HOME/Library/LaunchAgents/$label.plist"
-mkdir -p "$(dirname "$plist")"
-cat >"$plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>$label</string>
-  <key>ProgramArguments</key><array><string>/bin/sleep</string><string>3600</string></array>
-</dict></plist>
-PLIST
-launchctl bootstrap "gui/$UID" "$plist"
-touch "$HOME/Library/LaunchAgents/dev.github-runner-mac.tray.plist"
+# The job's page, as the dispatcher records it once GitHub shows our runner on the job.
+echo "https://github.com/jonnyzzz/redvig/actions/runs/52837600913/job/163576542101" >"$logs/slot-1.url"
+
+# "Runner on": a stand-in process named like the dispatcher, in its pid file.
+rm -f "$logs/serve.error"
+(exec -a "runner-octopus --serve" /bin/sleep 3600) </dev/null >/dev/null 2>&1 &
+echo $! >"$logs/serve.pid"

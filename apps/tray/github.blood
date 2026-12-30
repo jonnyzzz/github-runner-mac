@@ -1,0 +1,210 @@
+/// The GitHub REST API, over Blood's HTTP client (pkg/http, TLS by tls.awslc). The token
+/// is gh's (`gh auth token`), so the app never asks for one of its own.
+namespace tray
+
+/// Labels every job VM's runner registers with, and the one a job must ask for.
+pub const RUNNER_LABELS: [str; 4] = ["self-hosted", "macOS", "ARM64", "tart"]
+pub const REQUIRED_LABEL: str = "tart"
+/// Runner names: ghr-<host>-<slot>-<stamp>; job VMs: ghr-job-<slot>-<stamp>.
+pub const RUNNER_NAME_PREFIX: str = "ghr"
+pub const JOB_VM_PREFIX: str = "ghr-job-"
+
+/// Run events whose code comes from the repository itself or an approved fork PR.
+/// pull_request_target and workflow_run are left out: they run with secrets on
+/// someone else's change.
+pub const SAFE_EVENTS: [str; 9] = ["push", "pull_request", "workflow_dispatch", "schedule", "merge_group", "release", "create", "delete", "repository_dispatch"]
+
+@derive(Show)
+pub struct GhError { pub what: str }
+
+pub struct Gh { pub token: str }
+
+/// Whether `xs` has `x` (arrays and slices have no `.contains`).
+pub fn has(xs: [str], x: str) -> bool {
+    for y in xs { if y == x { return true } }
+    false
+}
+
+@derive(std.Json) pub struct GhLogin { pub login: str }
+@derive(std.Json) pub struct GhRepoRef { pub full_name: str }
+@derive(std.Json) pub struct GhRun {
+    pub id: u64
+    pub event: str
+    pub triggering_actor: Option<GhLogin>
+    pub head_repository: Option<GhRepoRef>
+    pub repository: GhRepoRef
+}
+@derive(std.Json) pub struct GhRuns { pub workflow_runs: Vec<GhRun> }
+@derive(std.Json) pub struct GhJob { pub id: u64, pub run_id: u64, pub status: str, pub labels: Vec<str>, pub runner_name: Option<str>, pub html_url: str = "" }
+@derive(std.Json) pub struct GhJobs { pub jobs: Vec<GhJob> }
+@derive(std.Json) pub struct GhRunner { pub id: u64, pub name: str, pub status: str, pub busy: bool }
+@derive(std.Json) pub struct GhRunners { pub runners: Vec<GhRunner> }
+@derive(std.Json) pub struct GhApproval { pub approval_policy: str }
+@derive(std.Json) pub struct GhPerms { pub push: bool = false, pub maintain: bool = false, pub admin: bool = false }
+@derive(std.Json) pub struct GhCollaborator { pub login: str, pub permissions: GhPerms }
+
+/// gh's token. Fails when gh is missing or not logged in.
+pub fn gh_connect() -> Gh needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+    let token = command_output([gh_path(), "auth", "token"])
+    if token.is_empty() { fail GhError { what: "no GitHub token: install gh and run `gh auth login`" } }
+    Gh { token }
+}
+
+priv fn request(gh: Gh, method: str, path: str, body: str) -> str needs { http.Client } fails { GhError } {
+    let url = "https://api.github.com$path"
+    let base = match method {
+        "POST" => http.ClientRequest.post(url)
+        "DELETE" => http.ClientRequest.delete(url)
+        _ => http.ClientRequest.get(url)
+    }
+    let req = try {
+        base.with_bearer(gh.token)?
+            .with_header("Accept", "application/vnd.github+json")?
+            .with_header("X-GitHub-Api-Version", "2022-11-28")?
+            .with_header("User-Agent", "runner-octopus")?
+    } catch { _ => fail GhError { what: "bad request header for $path" } }
+    let req2 = if body.is_empty() { move req } else { req.with_json_body(body) }
+    let text = try { http.Client.execute(req2)?.filter_status_ok()?.text()? } catch {
+        e => fail GhError { what: "$method $path: $e" }
+    }
+    text
+}
+
+pub fn gh_get(gh: Gh, path: str) -> str needs { http.Client } fails { GhError } { request(gh, "GET", path, "")? }
+pub fn gh_post(gh: Gh, path: str, body: str) -> str needs { http.Client } fails { GhError } { request(gh, "POST", path, body)? }
+pub fn gh_delete(gh: Gh, path: str) needs { http.Client } fails { GhError } { let _ = request(gh, "DELETE", path, "")? }
+
+pub fn decode_or<T: std.Json>(text: str, what: str) -> T fails { GhError } {
+    std.json.decode<T>(text) catch { std.json.Bad { .. } => fail GhError { what: "unexpected answer from GitHub for $what" } }
+}
+
+/// May this run use the Mac: a safe event, triggered by an allowed user, or a pull
+/// request from a fork when the repository makes such PRs wait for approval.
+pub fn run_allowed(run: GhRun, users: [str], fork_prs_ok: bool) -> bool {
+    if !has(SAFE_EVENTS, run.event) { return false }
+    let who = if run.triggering_actor is .Some(a) { a.login.clone() } else { "" }
+    if !who.is_empty() && has(users, who) { return true }
+    if fork_prs_ok && run.event == "pull_request" {
+        if run.head_repository is .Some(h) { return h.full_name != run.repository.full_name }
+    }
+    false
+}
+
+/// The jobs of the allowed runs that matter for dispatching: queued ones this runner can
+/// take (they ask for REQUIRED_LABEL and all their labels are ours), and the runners that
+/// have taken a job. Status and runner name come from the same answer, so a job GitHub
+/// still lists as queued has no runner here either.
+pub struct Census { pub queued: Vec<u64>, pub taken: Vec<str>, pub taken_urls: Vec<str> = [] }
+
+pub fn job_matches(labels: [str]) -> bool {
+    let ours: Vec<str> = []
+    for l in RUNNER_LABELS { ours.push(std.text.ascii_lower_str(l)) }
+    let asks = false
+    for l in labels {
+        let low = std.text.ascii_lower_str(l)
+        if !ours.contains(low) { return false }
+        if low == std.text.ascii_lower_str(REQUIRED_LABEL) { asks = true }
+    }
+    asks
+}
+
+pub fn census_of(jobs: [GhJob]) -> Census {
+    let c = Census { queued: [], taken: [], taken_urls: [] }
+    for j in jobs {
+        if j.status == "queued" {
+            if job_matches(j.labels) { c.queued.push(j.id) }
+        } else if j.runner_name is .Some(n) {
+            if !n.is_empty() {
+                c.taken.push(n.clone())
+                c.taken_urls.push(if j.html_url.starts_with("https://github.com/") { j.html_url.clone() } else { "" })
+            }
+        }
+    }
+    c
+}
+
+/// IDs of REPO's queued and in-progress runs that may use the Mac.
+pub fn allowed_run_ids(gh: Gh, repo: str, users: [str], fork_prs_ok: bool) -> Vec<u64> needs { http.Client } fails { GhError } {
+    let ids: Vec<u64> = []
+    for status in ["queued", "in_progress"] {
+        let runs: GhRuns = decode_or(gh_get(gh, "/repos/$repo/actions/runs?status=$status&per_page=100")?, "runs")?
+        for r in runs.workflow_runs { if run_allowed(r, users, fork_prs_ok) && !ids.contains(r.id) { ids.push(r.id) } }
+    }
+    ids
+}
+
+pub fn job_census(gh: Gh, repo: str, users: [str], fork_prs_ok: bool) -> Census needs { http.Client } fails { GhError } {
+    let all: Vec<GhJob> = []
+    for id in allowed_run_ids(gh, repo, users, fork_prs_ok)? {
+        let jobs: GhJobs = decode_or(gh_get(gh, "/repos/$repo/actions/runs/$id/jobs?filter=latest&per_page=100")?, "jobs")?
+        for j in move jobs.jobs { all.push(move j) }
+    }
+    census_of(all)
+}
+
+/// Fork PRs may use the Mac only if the repository requires approval for every external
+/// contributor's PR, and everyone who can push is an allowed user (so only they approve).
+pub fn fork_prs_verified(gh: Gh, repo: str, users: [str]) -> bool needs { http.Client } {
+    let ok = try {
+        let a: GhApproval = decode_or(gh_get(gh, "/repos/$repo/actions/permissions/fork-pr-contributor-approval")?, "approval policy")?
+        if a.approval_policy != "all_external_contributors" { false } else {
+            let cs: Vec<GhCollaborator> = decode_or(gh_get(gh, "/repos/$repo/collaborators?per_page=100&affiliation=all")?, "collaborators")?
+            let writers: u64 = 0
+            let all_allowed = true
+            for c in cs {
+                if c.permissions.push || c.permissions.maintain || c.permissions.admin {
+                    writers += 1
+                    if !has(users, c.login) { all_allowed = false }
+                }
+            }
+            writers > 0 && all_allowed
+        }
+    } catch { GhError { .. } => false }
+    ok
+}
+
+/// This host's offline runner registrations in REPO (left by a crash).
+pub fn stale_runners(gh: Gh, repo: str, prefix: str) -> Vec<GhRunner> needs { http.Client } fails { GhError } {
+    let rs: GhRunners = decode_or(gh_get(gh, "/repos/$repo/actions/runners?per_page=100")?, "runners")?
+    let out: Vec<GhRunner> = []
+    for r in move rs.runners { if r.status == "offline" && r.name.starts_with(prefix) { out.push(move r) } }
+    out
+}
+
+pub fn delete_runner(gh: Gh, repo: str, id: u64) needs { http.Client } fails { GhError } {
+    gh_delete(gh, "/repos/$repo/actions/runners/$id")?
+}
+
+test "runs from allowed users and approved fork PRs may use the Mac" {
+    let mine = GhRun { id: 1, event: "push", triggering_actor: .Some(GhLogin { login: "me" }), head_repository: .None, repository: GhRepoRef { full_name: "me/r" } }
+    assert run_allowed(mine, ["me"], false)
+    let target = GhRun { id: 2, event: "pull_request_target", triggering_actor: .Some(GhLogin { login: "me" }), head_repository: .None, repository: GhRepoRef { full_name: "me/r" } }
+    assert !run_allowed(target, ["me"], true)
+    let fork = GhRun { id: 3, event: "pull_request", triggering_actor: .Some(GhLogin { login: "x" }), head_repository: .Some(GhRepoRef { full_name: "x/r" }), repository: GhRepoRef { full_name: "me/r" } }
+    assert run_allowed(fork, ["me"], true)
+    assert !run_allowed(fork, ["me"], false)
+    let branch = GhRun { id: 4, event: "pull_request", triggering_actor: .Some(GhLogin { login: "x" }), head_repository: .Some(GhRepoRef { full_name: "me/r" }), repository: GhRepoRef { full_name: "me/r" } }
+    assert !run_allowed(branch, ["me"], true)
+}
+
+test "census: our queued jobs and the runners that took jobs" {
+    let jobs = std.json.decode<GhJobs>(r#"{"jobs": [
+        {"id": 10, "run_id": 1, "status": "queued", "labels": ["self-hosted", "macOS", "tart"], "runner_name": null},
+        {"id": 11, "run_id": 1, "status": "queued", "labels": ["ubuntu-latest"], "runner_name": null},
+        {"id": 12, "run_id": 1, "status": "queued", "labels": ["self-hosted", "macOS"], "runner_name": null},
+        {"id": 13, "run_id": 1, "status": "queued", "labels": ["self-hosted", "TART", "gpu"], "runner_name": null},
+        {"id": 14, "run_id": 1, "status": "in_progress", "labels": ["self-hosted", "tart"], "runner_name": "ghr-m1-1-x"},
+        {"id": 15, "run_id": 1, "status": "completed", "labels": ["ubuntu-latest"], "runner_name": "GitHub Actions 7"}
+    ]}"#)?
+    let c = census_of(jobs.jobs)
+    assert c.queued == [10]
+    assert c.taken == ["ghr-m1-1-x", "GitHub Actions 7"]
+}
+
+test "runs decode with null actors and repositories" {
+    let runs = std.json.decode<GhRuns>(r#"{"total_count": 1, "workflow_runs": [
+        {"id": 5, "event": "schedule", "triggering_actor": null, "head_repository": null, "repository": {"full_name": "me/r", "id": 9}, "status": "queued"}
+    ]}"#)?
+    assert runs.workflow_runs.len() == 1 && runs.workflow_runs[0].triggering_actor.is_none()
+    assert !run_allowed(runs.workflow_runs[0], ["me"], true)
+}

@@ -36,15 +36,20 @@ jobs:
         env:
           APP_VERSION: ${{ inputs.version }}
         run: apps/tray/build.sh
-      - name: UI test (menu opens and renders ctl.sh's menu)
+      - name: UI test (menu opens; the app starts its dispatcher, which explains why it can't run here)
         run: |
           printf 'GITHUB_REPOS="owner/repo"\nALLOWED_ACTORS=nobody\n' > config.env
           mkdir -p logs
           bin/ctl.sh menu | tee /tmp/menu.tsv
           grep -q '^action	1	Start runner' /tmp/menu.tsv
+          grep -q '^submenu	Recent builds' /tmp/menu.tsv
           open --env GITHUB_RUNNER_MAC_ROOT="$PWD" --env RUNNER_OCTOPUS_OPEN_MENU=1 "apps/tray/build/Runner Octopus.app"
           sleep 8
-          pgrep -x runner-octopus
+          pgrep -f 'MacOS/runner-octopus$'
+          # No Tart in this VM (job code never gets one): the dispatcher must say so.
+          cat logs/journal.log
+          grep -q 'Tart is not installed' logs/serve.error
+          bin/ctl.sh menu | grep -q 'Tart is not installed'
           pkill -x runner-octopus
       - name: README screenshot (service on, a build running, recent builds)
         run: |
@@ -58,7 +63,7 @@ jobs:
           # Crop to the app's own windows (icon + open menu). This must be the VM's first
           # screen capture: macOS asks for screen-recording consent after the first one,
           # and that dialog would show up in later captures.
-          rect="$(swift apps/tray/demo/window-bounds.swift "$(pgrep -x runner-octopus)")"
+          rect="$(swift apps/tray/demo/window-bounds.swift "$(pgrep -f 'MacOS/runner-octopus$')")"
           echo "menu bounds: $rect"
           screencapture -x -R "$rect" /tmp/menu.png
           screencapture -x /tmp/screen-demo.png

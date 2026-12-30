@@ -179,7 +179,9 @@ pub fn on_settings(mut st: SettingsState, move msg: SettingsMsg, mut cmds: ui.Cm
 pub fn apply_settings() needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let root = root_dir()
     if root.is_empty() { return }
-    let script = "cd \"$root\" && { bin/protect-repos.sh; bin/ctl.sh restart; } >>logs/settings.log 2>&1"
+    // New settings apply from the next dispatcher: this one finishes its running jobs and
+    // exits (logs/drain), and the app starts the next.
+    let script = "cd \"$root\" && mkdir -p logs && bin/protect-repos.sh >>logs/journal.log 2>&1; touch logs/drain"
     let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
     let child = std.sys.spawn_io(std.sys.argv_command(["/bin/bash", "-c", script]), opts) catch {
         std.sys.IoError { .. } => return

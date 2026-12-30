@@ -1,44 +1,40 @@
 #!/bin/bash
-# Control surface for the tray app (and humans). Plain tab-separated output.
+# Read-only views for the tray app (and humans). Plain tab-separated output. The runner
+# itself is the app: its dispatcher (`runner-octopus --serve`) runs while the app runs.
 #
-#   ctl.sh status            service state, then one line per busy slot
+#   ctl.sh status            dispatcher state, then one line per busy slot
 #   ctl.sh history [N]       last N builds, newest first
-#   ctl.sh service on|off    install+start / stop+uninstall the dispatcher LaunchAgent
-#   ctl.sh restart           restart the dispatcher once running jobs finish (new config)
-#   ctl.sh login on|off|status   start the tray app at login
-#   ctl.sh install-tray APP  install a built tray .app to ~/Applications, enable login, launch it
+#   ctl.sh install-tray APP  install a built tray .app to ~/Applications and start it
 #   ctl.sh menu              the tray menu, ready to render (see below)
 #   ctl.sh badge             status icon key: off | g, r, i per runner (see cmd_badge)
-#   ctl.sh do TAG            run the menu action with that tag
+#   ctl.sh do TAG            run the menu action with that tag (the app handles the rest)
 #
 # Output formats (TAB-separated):
 #   status:  "service<TAB>on|off<TAB>pid"
-#            "slot<TAB>N<TAB>booting|waiting|running<TAB>repo<TAB>job<TAB>since-epoch"
+#            "slot<TAB>N<TAB>booting|waiting|running<TAB>repo<TAB>job<TAB>since-epoch<TAB>job-url"
 #   history: "build<TAB>finished-epoch<TAB>seconds<TAB>repo<TAB>workflow / job<TAB>result<TAB>url"
 #   menu:    "title<TAB>text" (disabled line), "sep", "action<TAB>tag<TAB>text<TAB>checked(0|1)",
-#            "link<TAB>text<TAB>https-url"
+#            "link<TAB>text<TAB>https-url", "submenu<TAB>title" ... "end"
 source "$(dirname "$0")/../lib/common.sh"
 LOG_TAG=ctl
 
-SERVICE_LABEL="dev.github-runner-mac.dispatcher"
-TRAY_LABEL="dev.github-runner-mac.tray"
-TRAY_PLIST="$HOME/Library/LaunchAgents/$TRAY_LABEL.plist"
 APP_NAME="Runner Octopus"
 APP_DIR="$HOME/Applications/$APP_NAME.app"
 SUPPORT_DIR="$HOME/Library/Application Support/github-runner-mac"
 
+# The dispatcher's pid (logs/serve.pid, written by `runner-octopus --serve`), if it runs.
 service_pid() {
-  launchctl print "gui/$UID/$SERVICE_LABEL" 2>/dev/null | awk '$1 == "pid" && $2 == "=" {print $3; exit}'
+  local pid; pid="$(cat "$LOG_DIR/serve.pid" 2>/dev/null)"
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 0
+  ps -o stat=,command= -p "$pid" 2>/dev/null | grep -v '^Z' | grep -q -- ' --serve' && echo "$pid"
+  return 0
 }
 
 cmd_status() {
   local pid; pid="$(service_pid)"
-  if launchctl print "gui/$UID/$SERVICE_LABEL" >/dev/null 2>&1; then
-    printf 'service\ton\t%s\n' "${pid:-}"
-  else
-    printf 'service\toff\t\n'
-  fi
-  local f slot repo vm since state job log
+  if [[ -n "$pid" ]]; then printf 'service\ton\t%s\n' "$pid"
+  else printf 'service\toff\t\n'; fi
+  local f slot repo vm since state job log url
   for f in "$LOG_DIR"/slot-*.state; do
     [[ -e "$f" ]] || continue
     slot="${f##*/slot-}"; slot="${slot%.state}"
@@ -48,7 +44,9 @@ cmd_status() {
     if [[ -n "$job" ]]; then state=running
     elif grep -q 'Listening for Jobs' "$log" 2>/dev/null; then state=waiting
     else state=booting; fi
-    printf 'slot\t%s\t%s\t%s\t%s\t%s\n' "$slot" "$state" "$repo" "$job" "$since"
+    url="$(cat "$LOG_DIR/slot-$slot.url" 2>/dev/null)"
+    [[ "$url" == https://github.com/* ]] || url=""
+    printf 'slot\t%s\t%s\t%s\t%s\t%s\t%s\n' "$slot" "$state" "$repo" "$job" "$since" "$url"
   done
 }
 
@@ -62,76 +60,18 @@ cmd_history() {
       .result, .url ] | map(gsub("\t"; " ")) | @tsv' 2>/dev/null || true
 }
 
-cmd_service() {
-  case "${1:-}" in
-    on)  "$ROOT_DIR/bin/install-service.sh" ;;
-    off) "$ROOT_DIR/bin/install-service.sh" -u ;;
-    *)   die "usage: ctl.sh service on|off" ;;
-  esac
-}
-
-# Restarting the dispatcher stops its slots and kills their jobs, so drain first: the
-# dispatcher starts no new VMs while logs/drain exists (the new one removes it), and the
-# restart waits until no slot is left.
-cmd_restart() {
-  launchctl print "gui/$UID/$SERVICE_LABEL" >/dev/null 2>&1 || die "the service is off: bin/ctl.sh service on"
-  touch "$LOG_DIR/drain"
-  sleep $((POLL_INTERVAL + 5))   # a dispatch already under way gets to write its slot state
-  local n
-  while n="$(cmd_status | grep -c '^slot' || true)"; (( n > 0 )); do
-    log "Waiting for $n slot(s) to finish; no new jobs start meanwhile"
-    sleep 15
-  done
-  launchctl print "gui/$UID/$SERVICE_LABEL" >/dev/null 2>&1 \
-    || die "the service stopped while waiting (bin/ctl.sh service off, or switched off under System Settings > Login Items)"
-  launchctl kickstart -k "gui/$UID/$SERVICE_LABEL" || die "launchctl kickstart failed"
-  log "Dispatcher restarted"
-}
-
-write_tray_plist() {
-  local exe="$APP_DIR/Contents/MacOS/runner-octopus"
-  mkdir -p "$(dirname "$TRAY_PLIST")"
-  cat >"$TRAY_PLIST" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>$TRAY_LABEL</string>
-  <key>ProgramArguments</key><array><string>$exe</string></array>
-  <key>EnvironmentVariables</key>
-  <dict><key>GITHUB_RUNNER_MAC_ROOT</key><string>$ROOT_DIR</string></dict>
-  <key>RunAtLoad</key><true/>
-  <key>LimitLoadToSessionType</key><string>Aqua</string>
-  <key>ProcessType</key><string>Interactive</string>
-</dict>
-</plist>
-EOF
-}
-
-cmd_login() {
-  case "${1:-status}" in
-    # Only (re)writes the plist: it takes effect at the next login. Not loaded now,
-    # because loading it would start a second copy next to the running tray app.
-    on)     write_tray_plist; log "Tray app will start at login" ;;
-    off)    rm -f "$TRAY_PLIST"; log "Tray app will not start at login" ;;
-    status) if [[ -f "$TRAY_PLIST" ]]; then echo on; else echo off; fi ;;
-    *)      die "usage: ctl.sh login on|off|status" ;;
-  esac
-}
-
 cmd_install_tray() {
   local src="${1:?usage: ctl.sh install-tray PATH/TO/Runner Octopus.app}"
   [[ -x "$src/Contents/MacOS/runner-octopus" ]] || die "$src is not a Runner Octopus app bundle"
   mkdir -p "$HOME/Applications" "$SUPPORT_DIR"
+  # Quitting the app stops the dispatcher; its jobs are ended (GitHub is told).
   pkill -x runner-octopus 2>/dev/null || true
   rm -rf "$APP_DIR" && ditto "$src" "$APP_DIR"
   xattr -dr com.apple.quarantine "$APP_DIR" 2>/dev/null || true
-  # Lets the app find this checkout when started from Finder instead of launchd.
+  # Lets the app find this checkout.
   printf '%s\n' "$ROOT_DIR" >"$SUPPORT_DIR/root"
-  write_tray_plist
-  launchctl bootout "gui/$UID/$TRAY_LABEL" 2>/dev/null || true
-  launchctl bootstrap "gui/$UID" "$TRAY_PLIST"
-  log "Installed $APP_DIR; starts at login (toggle in its menu)"
+  open "$APP_DIR"
+  log "Installed and started $APP_DIR (Start at login: in its menu)"
 }
 
 human_duration() {
@@ -148,37 +88,35 @@ result_mark() {
   esac
 }
 
-# Menu tags: 1 start/stop service, 3 toggle start-at-login, 4 open logs folder,
-# 5 Settings window and 9 quit (both handled by the app itself).
+# Menu tags: 1 start/stop the runner, 3 start at login, 5 Settings window, 9 quit (the
+# app handles these), 4 open the logs folder, 6 open the journal.
 cmd_menu() {
-  local status service now line kind slot state repo job since busy=0
+  local status service now line kind slot state repo job since url busy=0 err
   status="$(cmd_status)"; now="$(date +%s)"
   service="$(awk -F'\t' '$1 == "service" {print $2}' <<<"$status")"
   if [[ "$service" == on ]]; then printf 'title\tRunner: on, serving %s repos\n' "$(wc -w <<<"$GITHUB_REPOS" | tr -d ' ')"
+  elif [[ -e "$LOG_DIR/quit-pending" ]]; then printf 'title\tQuitting: waiting for the jobs to finish\n'
   else printf 'title\tRunner: off\n'; fi
+  err="$(head -c 300 "$LOG_DIR/serve.error" 2>/dev/null | tr '\t\n' '  ' || true)"
+  [[ -n "$err" && "$service" != on ]] && printf 'title\t⚠️ %s\n' "$err"
+  [[ -e "$LOG_DIR/drain" && "$service" == on ]] && printf 'title\tFinishing running jobs; no new ones start\n'
   printf 'title\t%s × VM: %s CPU, %s GB RAM%s, net %s\n' "$RUNNER_COUNT" "$VM_CPU" \
     $((VM_MEMORY_MB / 1024)) "${VM_DISK_GB:+, $VM_DISK_GB GB disk}" "$NET_MODE"
-  while IFS=$'\t' read -r kind slot state repo job since; do
+  while IFS=$'\t' read -r kind slot state repo job since url; do
     [[ "$kind" == slot ]] || continue
     busy=$((busy + 1))
     case "$state" in
-      running) printf 'title\t▶ %s · %s · %s\n' "${repo#*/}" "${job:0:60}" "$(human_duration $((now - since)))" ;;
+      running)
+        line="▶ ${repo#*/} · ${job:0:60} · $(human_duration $((now - since)))"
+        if [[ -n "$url" ]]; then printf 'link\t%s\t%s\n' "$line" "$url"; else printf 'title\t%s\n' "$line"; fi ;;
       waiting) printf 'title\t… %s · waiting for its job\n' "${repo#*/}" ;;
       *)       printf 'title\t… %s · starting a fresh VM\n' "${repo#*/}" ;;
     esac
   done <<<"$status"
   (( busy == 0 )) && [[ "$service" == on ]] && printf 'title\tIdle, waiting for jobs\n'
   echo sep
-  if [[ "$service" == on ]]; then
-    if (( busy > 0 )); then printf 'action\t1\tStop runner (cancels %d running)\t0\n' "$busy"
-    else printf 'action\t1\tStop runner\t0\n'; fi
-  else printf 'action\t1\tStart runner\t0\n'; fi
-  printf 'action\t3\tStart at login\t%s\n' "$([[ -f "$TRAY_PLIST" ]] && echo 1 || echo 0)"
-  printf 'action\t5\tSettings…\t0\n'
-  printf 'action\t4\tOpen logs folder\t0\n'
-  echo sep
-  printf 'title\tRecent builds\n'
-  local any=0 finished secs title result url when
+  local any=0 finished secs title result when
+  printf 'submenu\tRecent builds\n'
   while IFS=$'\t' read -r kind finished secs repo title result url; do
     [[ "$kind" == build ]] || continue
     any=1
@@ -188,6 +126,15 @@ cmd_menu() {
     else printf 'title\t%s (%s)\n' "$line" "$result"; fi
   done < <(cmd_history 12)
   (( any )) || printf 'title\tNo builds yet\n'
+  echo end
+  echo sep
+  if [[ "$service" == on ]]; then
+    if (( busy > 0 )); then printf 'action\t1\tStop runner…\t0\n'; else printf 'action\t1\tStop runner\t0\n'; fi
+  else printf 'action\t1\tStart runner\t0\n'; fi
+  printf 'action\t3\tStart at login\t0\n'
+  printf 'action\t5\tSettings…\t0\n'
+  printf 'action\t6\tOpen journal\t0\n'
+  printf 'action\t4\tOpen logs folder\t0\n'
   echo sep
   printf 'action\t9\tQuit Runner Octopus\t0\n'
 }
@@ -210,9 +157,8 @@ cmd_badge() {
 
 cmd_do() {
   case "${1:-}" in
-    1) if launchctl print "gui/$UID/$SERVICE_LABEL" >/dev/null 2>&1; then cmd_service off; else cmd_service on; fi ;;
-    3) if [[ -f "$TRAY_PLIST" ]]; then cmd_login off; else cmd_login on; fi ;;
     4) open "$LOG_DIR" ;;
+    6) touch "$LOG_DIR/journal.log"; open -a Console "$LOG_DIR/journal.log" ;;
     *) die "unknown action '${1:-}'" ;;
   esac
 }
@@ -223,9 +169,6 @@ case "${1:-}" in
   do)           cmd_do "${2:-}" ;;
   status)       cmd_status ;;
   history)      cmd_history "${2:-15}" ;;
-  service)      cmd_service "${2:-}" ;;
-  restart)      cmd_restart ;;
-  login)        cmd_login "${2:-status}" ;;
   install-tray) cmd_install_tray "${2:-}" ;;
   *)            sed -n '2,15p' "$0"; exit 1 ;;
 esac
