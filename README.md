@@ -7,32 +7,42 @@ blood-octopus menu bar app to watch and control them.
   deleted when the job ends. No job code ever runs on the host.
 - **Only your own runs, or external PRs you approved,** can reach the Mac.
 - **Several repositories** share up to two VMs at a time, Apple's limit per Mac.
-- **Runner Octopus** 🐙, a menu bar app written in [Blood](https://blood-lang.org), shows
-  what the runner is doing and the recent builds, and turns the runner and its
-  start-at-login on and off.
+- **Runner Octopus** 🐙, a menu bar app written in [Blood](https://blood-lang.org), *is*
+  the runner: launch it and the runner works. Its menu shows the running and recent
+  builds (click to open them on GitHub), and its Settings window picks the VMs, the
+  repositories and the allowed users.
 
 <p align="center">
-  <img src="docs/runner-octopus.png" width="439" alt="Runner Octopus: the menu bar octopus with a half-green, half-gray dot, and its menu: runner on, 2 VMs, a redvig build running for 12 minutes, Stop runner, Start at login, Open logs folder, and the recent builds">
+  <img src="docs/runner-octopus.png" width="439" alt="Runner Octopus: the menu bar octopus with a half-green, half-gray dot, and its menu: runner on, 2 VMs, a redvig build running for 12 minutes, Recent builds, Stop runner, Start at login, Settings, Open journal">
 </p>
 
+## How it works
+
+**The app is the runner.** Start *Runner Octopus* and the runner runs; quit it and the
+runner stops. There is no service to install and no LaunchAgent: the app starts its
+dispatcher as its own child process, and "Start at login" is an ordinary login item.
+
 ```
-        GitHub (GITHUB_REPOS)                                 this Mac (host)
-  ┌──────────────────────────────────┐  poll queued jobs  ┌────────────────────────────────────────┐
-  │ job: runs-on [self-hosted,       │◄───────────────────┤ bin/dispatcher.sh   (launchd agent)    │
-  │      macOS, tart]                │  generate-jitconfig│   for each allowed queued job,         │
-  │ triggered by ALLOWED_ACTORS, or  │◄───────────────────┤   if a slot is free (max 2 VMs):       │
-  │ an approved fork PR              │                    │   └ bin/run-once.sh SLOT REPO          │
-  └──────────────▲───────────────────┘                    │       1. JIT config (single-use runner)│
-                 │ exactly one job                        │       2. tart clone golden → ghr-job-… │
-  ┌──────────────┴───────────────────────────┐            │       3. tart run --no-graphics        │
-  │ VM ghr-job-1-…  (macOS 15 guest)         │◄───────────┤       4. install + verify guard hook   │
-  │   job-started hook: re-checks the run,   │            │       5. tart exec: runner, one job    │
-  │   kills + powers off the VM if refused   │            │       6. record build, delete VM       │
-  │   job steps run HERE only                │            │ golden VM "gh-runner-golden": never    │
-  └──────────────────────────────────────────┘            │ runs jobs, only cloned (APFS CoW)      │
-                                                          │ Runner Octopus.app: menu bar, ctl.sh   │
-                                                          └────────────────────────────────────────┘
+        GitHub (your repositories)                            this Mac (host)
+  ┌──────────────────────────────────┐                  ┌─────────────────────────────────────────┐
+  │ job: runs-on [self-hosted,       │  poll: queued    │ Runner Octopus.app (menu bar)           │
+  │      macOS, ARM64, tart]         │  jobs, by job ID │  └ runner-octopus --serve  (dispatcher) │
+  │ run by you, or an external PR    │◄─────────────────┤     for each allowed queued job, if a   │
+  │ you approved                     │  single-use      │     VM slot is free (1 or 2):           │
+  │                                  │  runner config   │     └ bin/run-once.sh SLOT REPO         │
+  └──────────────▲───────────────────┘◄─────────────────┤        1. JIT config (one job only)     │
+                 │ exactly one job                      │        2. tart clone golden → ghr-job-… │
+  ┌──────────────┴───────────────────────────┐          │        3. tart run (headless)           │
+  │ VM ghr-job-1-…  (macOS 15 guest)         │◄─────────┤        4. install + verify the guard    │
+  │   the Actions runner lives only here     │          │        5. tart exec: runner, one job    │
+  │   guard hook re-checks the run first     │          │        6. record the build, delete VM   │
+  │   job steps run HERE, never on the host  │          │ golden VM gh-runner-golden: only cloned │
+  └──────────────────────────────────────────┘          └─────────────────────────────────────────┘
 ```
+
+The Actions runner is installed only in the golden VM image. The host never has one, so it
+cannot run a job even by mistake: every job gets a fresh copy-on-write clone of the golden
+VM, which is deleted when the job ends.
 
 ## Use it from a workflow
 
@@ -47,8 +57,8 @@ jobs:
       - run: sw_vers
 ```
 
-A job must ask for the `tart` label (`REQUIRED_LABEL`), and all its labels must be in
-`RUNNER_LABELS`. In a matrix, put the label list in the matrix value, for example
+A job must ask for the `tart` label, and all its labels must be among
+`self-hosted, macOS, ARM64, tart`. In a matrix, put the label list in the matrix value, for example
 `runner: [self-hosted, macOS, ARM64, tart]` with `runs-on: ${{ matrix.runner }}`.
 
 The VM is `ghcr.io/cirruslabs/macos-sequoia-base`: **macOS 15**, like GitHub's `macos-15`.
@@ -58,38 +68,50 @@ differences*).
 
 ## Setup
 
+You need an Apple Silicon Mac, [Tart](https://github.com/openai/tart), and the GitHub
+CLI logged in (`gh auth login`). The app uses gh's token, so it never asks for one.
+
 ```bash
-cp config.env.example config.env     # GITHUB_REPOS, ALLOWED_ACTORS, RUNNER_COUNT …
-bin/setup-host.sh                    # installs tart, pulls the image (~40 GB), builds the golden VM
-# once (and after each softnet upgrade): softnet keeps VMs off your LAN/Tailscale
+bin/setup-host.sh       # installs tart, pulls the macOS 15 image (~40 GB), builds the golden VM
+# Once, and again after each `brew upgrade softnet`: softnet keeps job VMs off your LAN and Tailscale.
 sudo chown root "$(readlink -f "$(command -v softnet)")" && sudo chmod u+s "$(readlink -f "$(command -v softnet)")"
-bin/smoke-test.sh                    # clone → boot → checks inside the guest → delete (no GitHub)
-bin/test-guard.sh                    # the in-VM guard allows/denies correctly, denial powers off
-bin/protect-repos.sh                 # require approval for every external contributor's PR
-bin/install-service.sh               # run the dispatcher under launchd (-u to uninstall)
+bin/smoke-test.sh       # clone → boot → checks inside the guest → delete (no GitHub)
+bin/test-guard.sh       # the in-VM guard allows and denies correctly; a denial powers the VM off
 ```
 
-`config.env` is git-ignored, and no secrets live in this repository. The GitHub token
-comes from `gh auth token` at runtime, or from `GITHUB_TOKEN` in `config.env`. It needs
-admin rights on each repository: classic `repo` scope, or fine-grained "Administration:
-write" plus "Actions: read".
+Then install the app (see [Install](#install)) and open **Settings…** from its menu:
 
-To serve another repository, add it to `GITHUB_REPOS`, run `bin/protect-repos.sh`, restart
-the service, and switch its macOS jobs to the labels above.
+<p align="center">
+  <img src="docs/settings.png" width="480" alt="Runner Octopus Settings: 1 or 2 VMs, CPU, memory, disk, network, the repositories to serve, the allowed users">
+</p>
+
+- **Virtual machines:** 1 or 2 at a time (Apple allows 2 per Mac), with one CPU, memory
+  and disk setting for all, and the network (softnet or NAT).
+- **Repositories:** your GitHub repositories as checkboxes, or any `owner/name`.
+- **Allowed users:** whose runs may use this Mac.
+
+**Save** writes `~/Library/Application Support/Runner Octopus/settings.json`, requires
+approval for external contributors' PRs on the chosen repositories, and restarts the
+dispatcher once the running jobs are done. Then switch the repositories' macOS jobs to the
+labels above.
+
+No secrets live in this repository. The token needs admin rights on each repository:
+classic `repo` scope, or fine-grained "Administration: write" plus "Actions: read" and
+"Commit statuses: write".
 
 ## Who can use the runner
 
-Only runs triggered by `ALLOWED_ACTORS` run here. External PRs run only after you
+Only runs triggered by the allowed users run here. External PRs run only after you
 approve them. Four layers enforce this:
 
-1. **GitHub's approval gate.** `bin/protect-repos.sh` sets each repository's fork-PR
-   policy to *Require approval for all external contributors*. Until approved, a run sits
+1. **GitHub's approval gate.** Settings > Save (`bin/protect-repos.sh`) sets each
+   repository's fork-PR policy to *Require approval for all external contributors*. Until approved, a run sits
    in `action_required` and is never queued.
 2. **The dispatcher** starts a VM only for a queued job that asks for `tart`, of a run that
-   - was triggered (`triggering_actor`) by someone in `ALLOWED_ACTORS`, or
+   - was triggered (`triggering_actor`) by one of the allowed users, or
    - is a fork `pull_request` in a repository where the dispatcher has **verified** that
      "queued" means "approved by you". The policy is `all_external_contributors`, and
-     everyone with write access is in `ALLOWED_ACTORS`. This is re-checked every 10
+     everyone with write access is an allowed user. This is re-checked every 10
      minutes. Otherwise, fork PRs are not served.
 
    It never serves events that run privileged code on behalf of others
@@ -108,10 +130,12 @@ Approve an external PR in its *Checks* tab or on the run page ("Approve and run"
 
 | Concern | What is done |
 |---|---|
-| Job code on the host | Never. Jobs run in Tart VMs. The host runs only `bin/`, `tart`, `gh` and the tray app. Even the tray app is built and UI-tested in VMs. |
+| Job code on the host | Never, and it can't: the Actions runner exists only in the VM image. The host runs only the app, `bin/`, `tart` and `gh`. Even the app is built and UI-tested in VMs. |
 | Leftovers between jobs | Each job gets a fresh APFS clone of the golden VM, deleted afterwards. The VM namespace (`ghr-job-*`) is swept on start. |
 | Runner credentials | Single-use JIT config. It reaches the guest over stdin and goes into `ACTIONS_RUNNER_INPUT_JITCONFIG` (not argv). Leftover registrations are deleted, including offline ones after a crash. |
-| Host token | Used only by `gh` child processes. Never exported to the VM. `GH_DEBUG` is unset, so HTTP bodies are never logged. `logs/` is `chmod 700`. |
+| Host token | gh's, read at runtime. Used by the dispatcher (Blood's HTTP client, TLS by AWS-LC) and `gh`. Never passed to a VM, never logged. `logs/` is `chmod 700`. |
+| Jobs lost mid-way | If a VM dies, or you end jobs with *Stop now*, the dispatcher cancels the workflow run and posts a commit status saying why, instead of leaving the job hanging on GitHub for ~10 minutes. |
+| macOS permissions | None beyond a login item: no LaunchAgent, no background item, no Keychain or screen access of its own. |
 | VM ↔ VM / host | No shared folders, clipboard, audio or USB. SSH and Screen Sharing are disabled in the golden image, so one VM can't log into another with the image's `admin/admin`. Network: see below. |
 | Runaway jobs | `IDLE_TIMEOUT` with no job, `JOB_TIMEOUT` overall, bounded `tart exec`/`stop`, and verified deletion. |
 | Golden image updates | `bin/prepare-golden.sh` refreshes a *staging* clone (runner tarball checked against GitHub's SHA-256), validates it, and only then replaces the golden VM. |
@@ -120,10 +144,10 @@ The design was audited by Codex (OpenAI). Its findings were fixed in `32e218e` a
 `ffdd4b8`, among them a hook that had been installed empty. `bin/test-guard.sh` now
 covers the guard.
 
-**Network: softnet (the default).** With `NET_MODE=nat`, a job VM can reach whatever the
+**Network: softnet (the default).** With NAT (Settings > Network), a job VM can reach whatever the
 host can: services on the host (`192.168.64.1`), your LAN, and your **Tailscale/VPN
 networks** (verified: the tailnet's DNS `100.100.100.100` answers from a job VM). The VM also
-inherits the host's DNS search domain. `NET_MODE=softnet` limits VMs to the internet. It
+inherits the host's DNS search domain. Softnet limits VMs to the internet. It
 blocks the private ranges, plus `SOFTNET_BLOCK` (default: Tailscale's `100.64.0.0/10` and
 link-local). `bin/smoke-test.sh` prints what a VM can reach. Softnet runs as root through its
 setuid bit, which needs a one-time setup, repeated after every `brew upgrade softnet`:
@@ -133,7 +157,7 @@ sudo chown root "$(readlink -f "$(command -v softnet)")"
 sudo chmod u+s  "$(readlink -f "$(command -v softnet)")"
 ```
 
-In softnet mode, the dispatcher and `bin/smoke-test.sh` refuse to start without it, and
+In softnet mode, the dispatcher (its menu shows ⚠️ with the command) and `bin/smoke-test.sh` refuse to start without it, and
 the smoke test fails if a VM can reach the host or Tailscale. On this Mac, a job VM
 reaches the internet but not `192.168.64.1` or `100.100.100.100`.
 
@@ -142,69 +166,80 @@ reaches the internet but not `192.168.64.1` or `100.100.100.100`.
 <img src="apps/tray/icon/octopus.svg" width="48" align="left" alt="blood octopus">
 
 A blood-red octopus in the menu bar, with a status dot in its corner. The dot has one
-half per runner, or is whole with `RUNNER_COUNT=1`:
+half per VM slot, or is whole with 1 VM:
 
 | Dot segment | Meaning |
 |---|---|
-| green | that runner is building |
+| green | that slot is building |
 | gray | idle |
 | red | idle, and the last build failed |
-| hollow ring (whole dot) | the runner service is off |
+| hollow ring (whole dot) | the runner is off |
 
-The menu shows the runner's state, the VM count and size (`RUNNER_COUNT`, `VM_CPU`,
-`VM_MEMORY_MB`, `VM_DISK_GB`, `NET_MODE` in `config.env`) and each running job. It also
-lists the last builds, which open the run on GitHub when you click them. From the menu
-you can **start and stop the runner** and turn **Start at login** on and off (on by
-default).
+The menu shows:
 
-The app is written in Blood and calls AppKit through the Objective-C runtime
-(`apps/tray/main.blood`). It holds no logic. Each time the menu opens, it renders what
-`bin/ctl.sh menu` prints, and each click runs `bin/ctl.sh do TAG`. You can use `ctl.sh`
-directly:
+- the runner's state and the VM size, or ⚠️ and what to fix when it can't run;
+- each **running build**: click it to open the job on GitHub;
+- **Recent builds** (a submenu): click one to open its run;
+- **Stop runner** / **Start runner**, **Start at login**, **Settings…**, **Open journal**,
+  **Open logs folder**, **Quit**.
 
-```bash
-bin/ctl.sh status        # service and busy slots
-bin/ctl.sh history 20    # recent builds (logs/history.jsonl)
-bin/ctl.sh service on|off
-bin/ctl.sh login on|off|status
-```
+**Stopping or quitting with jobs running** asks first: *finish them* (no new jobs start;
+the runner stops, or the app quits, once they are done) or *end them now* (their VMs are
+deleted, and their runs are cancelled on GitHub with a note on the commit). The app
+remembers whether the runner was on: the next launch starts it again.
 
-**Build and install.** The app is built only in a VM: the *tray app* workflow builds it
-on this repository's own runner and opens its menu in the VM as a UI test. It also
-seeds a demo state (`apps/tray/demo/`) and takes the screenshot above, cropped to the
-app's own windows. To install the latest release:
+**Journal.** `logs/journal.log` records what the dispatcher did: the jobs it saw (by ID),
+the VMs it started and deleted, the results, and the runs it cancelled. Each job's runner
+output is in `logs/<vm>.runner.log`, and the build history in `logs/history.jsonl`.
+
+### Install
 
 ```bash
 mkdir -p /tmp/ro && cd /tmp/ro
 curl -fsSLO https://github.com/jonnyzzz/github-runner-mac/releases/latest/download/runner-octopus.zip
 curl -fsSLO https://github.com/jonnyzzz/github-runner-mac/releases/latest/download/runner-octopus.zip.sha256
 shasum -a 256 -c runner-octopus.zip.sha256 && ditto -x -k runner-octopus.zip /tmp/ro
-cd - && bin/ctl.sh install-tray "/tmp/ro/Runner Octopus.app"   # → ~/Applications, starts at login
+cd - && bin/ctl.sh install-tray "/tmp/ro/Runner Octopus.app"   # → ~/Applications, and starts it
 ```
 
-**Releases.** Push a tag `vX.Y.Z`. The *release* workflow builds and UI-tests the app on
-this repository's own runner (a fresh VM, through the *tray app* workflow). A second
-job, also in a fresh VM and the only one with write access, verifies the zip's SHA-256
-and publishes the zip, its checksum and the menu screenshot as a GitHub release.
+The app finds this checkout (for the golden VM scripts and `bin/run-once.sh`) through the
+path `install-tray` saves.
 
-For local development, `bin/dev-vm.sh start` boots a persistent dev VM with Blood
-installed and the repository shared read-only. `bin/dev-vm.sh run 'apps/tray/build.sh'`
-builds the app there.
+### Inside the app
+
+| File | What |
+|---|---|
+| `apps/tray/main.blood` | Menu bar icon, menu, dialogs, login item: AppKit through Blood's `pkg/objc` |
+| `apps/tray/serve.blood` | The dispatcher (`runner-octopus --serve`) |
+| `apps/tray/github.blood` | GitHub REST client and the run and job filters (`pkg/http`, `tls.awslc`) |
+| `apps/tray/control.blood` | How the app starts, drains and stops the dispatcher |
+| `apps/tray/settings.blood`, `settings_window.blood` | Settings and their window (Blood's `pkg/ui`) |
+
+All packages come from the Blood project (anomalyco). The app and the dispatcher share
+a few files in `logs/`: `serve.pid` and `serve.lock` (the running dispatcher), `drain`
+(finish the jobs, then exit), `stop` (end them now), `serve.error` (why it can't run) and
+`slot-N.*` (each slot's state and job link). `bin/ctl.sh` still renders the menu text.
+
+**Builds and releases.** The app is built only in a VM: the *tray app* workflow builds it
+on this repository's own runner, runs its tests, and opens its menu in the VM as a UI test
+(including the dispatcher's start, which reports that the CI VM has no Tart). It also
+seeds a demo state (`apps/tray/demo/`) and takes the screenshots above. To release, push
+a tag `vX.Y.Z`: the *release* workflow builds and tests the app in a fresh VM, and a
+second job, also in a fresh VM and the only one with write access, verifies the zip's
+SHA-256 and publishes it.
+
+For development, `bin/dev-vm.sh start` boots a persistent dev VM with Blood, and
+`bin/dev-vm.sh run 'apps/tray/build.sh'` builds the app there.
 
 ## Operations
 
-| Task | Command |
+| Task | How |
 |---|---|
-| Service status / logs | `bin/ctl.sh status`, `logs/dispatcher.log`, `logs/<vm>.runner.log` |
-| Restart after a config change | `bin/ctl.sh restart`: waits for running jobs, starts no new ones meanwhile (`launchctl kickstart -k` would kill them) |
+| What is it doing | The menu; *Open journal*; `bin/ctl.sh status` |
+| Change repositories, users or VMs | Settings… (applied once running jobs finish) |
 | Update the golden image (new runner) | `bin/prepare-golden.sh` (`--rebuild` re-pulls the base image) |
 | Check the VM lifecycle | `bin/smoke-test.sh`, `bin/test-guard.sh` |
 | Check the repositories' approval policy | `bin/protect-repos.sh --check` |
-
-The dispatcher is a LaunchAgent, so macOS lists it under System Settings > General >
-Login Items > *Allow in the Background* (as a script by an unknown developer).
-Switching it off there stops the runner at once and kills running jobs, like
-`bin/ctl.sh service off`.
 
 At most 2 macOS VMs can run on one Mac, and that includes a running dev VM, which the
 dispatcher counts.
@@ -219,7 +254,7 @@ dispatcher counts.
   normally, and binaries built for older macOS (system Python, Node) are not affected. It
   broke redvig's tests: Python's `HTTPServer` calls `socket.getfqdn()` when it starts. The
   same suite passes on macOS 15 (31/31), whose Homebrew bottles are built for macOS 15.
-- The base image has only ~7 GB free. `VM_DISK_GB` (default 120) grows the golden disk.
+- The base image has only ~7 GB free. The disk setting (default 120 GB) grows the golden disk.
   `guest/refresh-guest.sh` grows the APFS container to fill it, and `bin/smoke-test.sh`
   fails below 30 GB free. A full disk shows up as odd test failures: servers that "did not
   start", or empty downloads.
@@ -229,17 +264,19 @@ dispatcher counts.
 
 | Path | What |
 |---|---|
-| `bin/dispatcher.sh` | Service: polls repositories, starts job VMs |
-| `bin/run-once.sh` | One job: JIT config, clone, boot, guard, runner, history, cleanup |
+| `apps/tray/` | Runner Octopus (Blood): the app, its dispatcher, Settings, icon, `demo/` (screenshot state, VM only) |
+| `bin/run-once.sh` | One job: JIT config, clone, boot, guard, runner, history, cleanup (started by the dispatcher) |
 | `bin/prepare-golden.sh`, `guest/refresh-guest.sh` | Build or refresh the golden VM (the guest part runs inside it) |
 | `guest/job-started-hook.sh` | The guard inside each job VM |
-| `bin/ctl.sh` | Status, history, service and login control, the tray app's menu |
+| `bin/ctl.sh` | Status, history and the menu text for the app; `install-tray` |
 | `bin/protect-repos.sh` | Require approval for external contributors' PRs |
 | `bin/smoke-test.sh`, `bin/test-guard.sh` | VM lifecycle and guard tests (no GitHub) |
-| `bin/dev-vm.sh` | Persistent dev VM, used to build the tray app |
-| `apps/tray/` | Runner Octopus (Blood), its icon, and `demo/` (screenshot state, VM only) |
-| `docs/` | The README screenshot, from the *tray app* workflow |
+| `bin/dev-vm.sh` | Persistent dev VM, used to build the app |
+| `docs/` | The README screenshots, from the *tray app* workflow |
 | `.github/workflows/` | `selftest.yml` (the runner), `tray.yml` (build + UI test of the app), `release.yml` |
+
+`config.env` (git-ignored) is what `bin/` reads; Settings keeps it in step with
+`settings.json` while those scripts remain.
 
 Built with [Tart](https://github.com/openai/tart) (FSL-1.1-ALv2: internal use is fine) and
 [Cirrus Labs' macOS images](https://github.com/cirruslabs/macos-image-templates).

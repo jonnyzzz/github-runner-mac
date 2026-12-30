@@ -5,6 +5,11 @@ on:
   push:
     paths: [".github/workflows/selftest.yml", "bin/**", "guest/**", "lib/**"]
   workflow_dispatch:
+    inputs:
+      hold_seconds:
+        description: Keep the job running this long (to try the menu link, drain and stop)
+        type: number
+        default: 0
 permissions:
   contents: read
 jobs:
@@ -26,3 +31,10 @@ jobs:
           sw_vers
           echo "host: $(hostname)  model: $(sysctl -n hw.model)  cpus: $(sysctl -n hw.ncpu)"
           echo "runner: $RUNNER_NAME  actor: $GITHUB_TRIGGERING_ACTOR"
+      - name: Hold
+        if: inputs.hold_seconds > 0
+        env:
+          HOLD: ${{ inputs.hold_seconds }}
+        run: |
+          [[ "$HOLD" =~ ^[0-9]{1,4}$ ]] || { echo "hold_seconds must be 0..9999"; exit 1; }
+          sleep "$HOLD"

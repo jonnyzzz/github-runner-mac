@@ -130,7 +130,7 @@ pub fn draw_settings(st: SettingsState, mut v: ui.View<SettingsMsg>) {
         }
         v.text("users-h", "GitHub users whose runs may use this Mac (comma-separated)", heading)
         v.field("users", "GitHub logins", st.users, ui.FieldSpec {}) { move t => SettingsMsg.Users(move t) }
-        v.text("note", st.note, muted)
+        if !st.note.is_empty() { v.text("note", st.note, muted) }
         v.row("buttons", ui.Box { gap: 10.0, justify: .End }) { mut v =>
             ui.kit.button(mut v, "cancel", "Cancel", ui.kit.ButtonStyle {}, .Dark, SettingsMsg.Cancel)
             ui.kit.button(mut v, "save", "Save", ui.kit.ButtonStyle { kind: .Primary }, .Dark, SettingsMsg.Save)
@@ -195,7 +195,7 @@ pub fn apply_settings() needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
 
 pub fn settings_main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost } {
     let st = settings_state()
-    ui.app.run("Runner Octopus Settings", 640.0, 760.0, move st, draw_settings,
+    ui.app.run("Runner Octopus Settings", 640.0, 860.0, move st, draw_settings,
         { mut s, move m, mut c => on_settings(mut s, move m, mut c) })
 }
 
