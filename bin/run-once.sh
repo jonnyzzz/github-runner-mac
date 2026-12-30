@@ -109,6 +109,10 @@ log "[$REPO] VM $VM_NAME up ($(tart ip "$VM_NAME" 2>/dev/null || echo 'no ip'));
 HOOK=/Users/admin/.runner-guard/job-started.sh
 run_bounded 30 tart exec -i "$VM_NAME" /bin/bash -c 'mkdir -p "$(dirname "$1")" && cat >"$1" && chmod 755 "$1"' _ "$HOOK" \
   <"$ROOT_DIR/guest/job-started-hook.sh" || die "could not install the guard hook"
+# Fail closed: an empty or altered hook would let every job through.
+want="$(shasum -a 256 <"$ROOT_DIR/guest/job-started-hook.sh" | awk '{print $1}')"
+have="$(run_bounded 30 tart exec "$VM_NAME" /bin/bash -c 'shasum -a 256 <"$1"' _ "$HOOK" | awk '{print $1}')"
+[[ -n "$want" && "$want" == "$have" ]] || die "guard hook in the VM does not match (want $want, have ${have:-none})"
 
 # Watchdog: stop the VM if no job is assigned within IDLE_TIMEOUT, or when the whole
 # cycle exceeds JOB_TIMEOUT.

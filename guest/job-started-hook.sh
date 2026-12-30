@@ -11,7 +11,9 @@
 #
 # A failing hook alone does not stop `if: always()` steps, so a denied job is killed:
 # the runner processes are terminated at once and the VM powers off.
-set -uo pipefail
+# The runner starts hooks with `bash -e -o pipefail`; an unexpected failure must not end
+# this script before it reaches the deny path, so errors are handled explicitly.
+set +e -u
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 actor="${GITHUB_TRIGGERING_ACTOR:-}"
@@ -50,9 +52,11 @@ jq -n --arg run_id "${GITHUB_RUN_ID:-}" --arg attempt "${GITHUB_RUN_ATTEMPT:-}" 
 [[ -z "$verdict" ]] && exit 0
 
 echo "::error::Refused by runner-guard: $verdict. This runner only runs jobs of: ${RUNNER_ALLOWED_ACTORS:-nobody}."
-sync
+sync || true
 # Kill the worker first (no further step can start), then the listener, then power off.
-pkill -KILL -f 'Runner.Worker' 2>/dev/null
-pkill -KILL -f 'Runner.Listener' 2>/dev/null
-sudo -n /sbin/shutdown -h now >/dev/null 2>&1 &
+# Every command tolerates failure: the runner starts hooks with `bash -e`.
+pkill -KILL -f 'Runner.Worker' 2>/dev/null || true
+pkill -KILL -f 'Runner.Listener' 2>/dev/null || true
+# Synchronous: a backgrounded shutdown would die with this hook's process group.
+sudo -n /sbin/shutdown -h now >/dev/null 2>&1 || sudo -n /sbin/halt -q >/dev/null 2>&1
 exit 1

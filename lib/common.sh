@@ -78,7 +78,8 @@ gh_get() {
 # (or 124 on timeout). macOS has no `timeout` binary.
 run_bounded() {
   local secs="$1"; shift
-  "$@" & local pid=$!
+  # `<&0`: a background command would otherwise get /dev/null as stdin.
+  "$@" <&0 & local pid=$!
   ( sleep "$secs"; kill -TERM "$pid" 2>/dev/null; sleep 5; kill -KILL "$pid" 2>/dev/null ) >/dev/null 2>&1 &
   local guard=$! rc=0
   wait "$pid" || rc=$?
