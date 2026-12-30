@@ -7,7 +7,7 @@ on:
   push:
     # Branches only: GitHub ignores `paths` for tag pushes, and release.yml builds tags.
     branches: ["**"]
-    paths: ["apps/tray/**", "bin/ctl.sh", ".github/workflows/tray.yml"]
+    paths: ["apps/tray/**", ".github/workflows/tray.yml"]
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -17,6 +17,10 @@ on:
         default: ""
 permissions:
   contents: read
+env:
+  # The app answers --menu and --badge (what its menu and status icon show) for tests.
+  APP_BIN: apps/tray/build/Runner Octopus.app/Contents/MacOS/runner-octopus
+  GITHUB_RUNNER_MAC_ROOT: ${{ github.workspace }}
 jobs:
   build:
     runs-on: [self-hosted, macOS, tart]
@@ -41,7 +45,7 @@ jobs:
         run: |
           printf 'GITHUB_REPOS="owner/repo"\nALLOWED_ACTORS=nobody\n' > config.env
           mkdir -p logs
-          bin/ctl.sh menu | tee /tmp/menu.tsv
+          "$APP_BIN" --menu | tee /tmp/menu.tsv
           grep -q '^action	1	Start runner' /tmp/menu.tsv
           grep -q '^submenu	Recent builds' /tmp/menu.tsv
           open --env GITHUB_RUNNER_MAC_ROOT="$PWD" --env RUNNER_OCTOPUS_OPEN_MENU=1 "apps/tray/build/Runner Octopus.app"
@@ -50,15 +54,15 @@ jobs:
           # No Tart in this VM (job code never gets one): the dispatcher must say so.
           cat logs/journal.log
           grep -q 'Tart is not installed' logs/serve.error
-          bin/ctl.sh menu | grep -q 'Tart is not installed'
+          "$APP_BIN" --menu | grep -q 'Tart is not installed'
           pkill -x runner-octopus
       - name: README screenshot (service on, a build running, recent builds)
         run: |
           printf 'GITHUB_REPOS="jonnyzzz/github-runner-mac jonnyzzz/redvig jonnyzzz/ratchet-ide jonnyzzz/jo-keyring"\nALLOWED_ACTORS=jonnyzzz\nVM_DISK_GB=120\nNET_MODE=softnet\n' > config.env
           apps/tray/demo/seed.sh "$PWD"
-          bin/ctl.sh menu
+          "$APP_BIN" --menu
           # 2 runners, one building, last build passed: dot half green, half gray.
-          [ "$(bin/ctl.sh badge)" = gi ]
+          [ "$("$APP_BIN" --badge)" = gi ]
           open --env GITHUB_RUNNER_MAC_ROOT="$PWD" --env RUNNER_OCTOPUS_OPEN_MENU=1 "apps/tray/build/Runner Octopus.app"
           sleep 8
           # Crop to the app's own windows (icon + open menu). This must be the VM's first

@@ -200,11 +200,11 @@ mkdir -p /tmp/ro && cd /tmp/ro
 curl -fsSLO https://github.com/jonnyzzz/github-runner-mac/releases/latest/download/runner-octopus.zip
 curl -fsSLO https://github.com/jonnyzzz/github-runner-mac/releases/latest/download/runner-octopus.zip.sha256
 shasum -a 256 -c runner-octopus.zip.sha256 && ditto -x -k runner-octopus.zip /tmp/ro
-cd - && bin/ctl.sh install-tray "/tmp/ro/Runner Octopus.app"   # → ~/Applications, and starts it
+cd - && bin/install-app.sh "/tmp/ro/Runner Octopus.app"   # → ~/Applications, and starts it
 ```
 
 The app finds this checkout (for the guard hook in `guest/` and the golden VM scripts)
-through the path `install-tray` saves.
+through the path `install-app.sh` saves.
 
 ### Inside the app
 
@@ -215,12 +215,13 @@ through the path `install-tray` saves.
 | `apps/tray/slot.blood` | One job (`runner-octopus --slot`): JIT config, clone, boot, guard, runner in the VM, history, cleanup |
 | `apps/tray/github.blood` | GitHub REST client and the run and job filters (`pkg/http`, `tls.awslc`) |
 | `apps/tray/control.blood` | How the app starts, drains and stops the dispatcher |
+| `apps/tray/menu.blood` | What the menu and the status icon show (`runner-octopus --menu`, `--badge`) |
 | `apps/tray/settings.blood`, `settings_window.blood` | Settings and their window (Blood's `pkg/ui`) |
 
 All packages come from the Blood project (anomalyco). The app and the dispatcher share
 a few files in `logs/`: `serve.pid` and `serve.lock` (the running dispatcher), `drain`
 (finish the jobs, then exit), `stop` (end them now), `serve.error` (why it can't run) and
-`slot-N.*` (each slot's state and job link). `bin/ctl.sh` still renders the menu text.
+`slot-N.*` (each slot's state, job link and stop request).
 
 **Builds and releases.** The app is built only in a VM: the *tray app* workflow builds it
 on this repository's own runner, runs its tests, and opens its menu in the VM as a UI test
@@ -237,7 +238,7 @@ For development, `bin/dev-vm.sh start` boots a persistent dev VM with Blood, and
 
 | Task | How |
 |---|---|
-| What is it doing | The menu; *Open journal*; `bin/ctl.sh status` |
+| What is it doing | The menu; *Open journal*; `runner-octopus --menu` prints the menu |
 | Change repositories, users or VMs | Settings… (applied once running jobs finish) |
 | Update the golden image (new runner) | `bin/prepare-golden.sh` (`--rebuild` re-pulls the base image) |
 | Check the VM lifecycle | `bin/smoke-test.sh`, `bin/test-guard.sh` |
@@ -269,7 +270,7 @@ dispatcher counts.
 | `apps/tray/` | Runner Octopus (Blood): the app, its dispatcher, Settings, icon, `demo/` (screenshot state, VM only) |
 | `bin/prepare-golden.sh`, `guest/refresh-guest.sh` | Build or refresh the golden VM (the guest part runs inside it) |
 | `guest/job-started-hook.sh` | The guard inside each job VM |
-| `bin/ctl.sh` | Status, history and the menu text for the app; `install-tray` |
+| `bin/install-app.sh` | Install a built app into ~/Applications and start it |
 | `bin/protect-repos.sh` | Require approval for external contributors' PRs |
 | `bin/smoke-test.sh`, `bin/test-guard.sh` | VM lifecycle and guard tests (no GitHub) |
 | `bin/dev-vm.sh` | Persistent dev VM, used to build the app |

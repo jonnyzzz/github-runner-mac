@@ -52,7 +52,7 @@ jobs:
           curl -fsSLO https://github.com/${GH_REPO}/releases/download/${TAG}/runner-octopus.zip.sha256
           shasum -a 256 -c runner-octopus.zip.sha256
           ditto -x -k runner-octopus.zip /tmp/runner-octopus
-          bin/ctl.sh install-tray "/tmp/runner-octopus/Runner Octopus.app"
+          bin/install-app.sh "/tmp/runner-octopus/Runner Octopus.app"
           \`\`\`
           NOTES
           gh release create "$TAG" --verify-tag --title "Runner Octopus ${TAG#v}" --notes-file notes.md \

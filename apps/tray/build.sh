@@ -13,9 +13,9 @@ rm -rf "$OUT" && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 blood pkg lock >/dev/null
 # Not `blood check` on the whole package: pkg/objc's class builder needs std.Unsafe,
 # which a dependency may not hold, and main.blood doesn't use it.
-blood check main.blood settings.blood settings_window.blood github.blood serve.blood control.blood slot.blood
+blood check main.blood settings.blood settings_window.blood github.blood serve.blood control.blood slot.blood menu.blood
 # blood test exits non-zero for those objc refusals too: fail only on our own.
-tests="$(blood test settings.blood settings_window.blood github.blood serve.blood slot.blood 2>&1 || true)"
+tests="$(blood test settings.blood settings_window.blood github.blood serve.blood slot.blood menu.blood 2>&1 || true)"
 echo "$tests" | tail -1
 if ! grep -q ' failed=0 ' <<<"$tests" || grep '^refused ' <<<"$tests" | grep -qv '^refused objc\.'; then
   echo "$tests"; exit 1
@@ -25,7 +25,7 @@ blood build tray.main -o "$APP/Contents/MacOS/runner-octopus"
 # Menu bar icon: 18 pt, drawn at 2x.
 sips -s format png -z 36 36 icon/octopus.svg --out "$APP/Contents/Resources/octopus.png" >/dev/null
 
-# Status icons: the octopus with a dot in the corner, one per `ctl.sh badge` key. The dot
+# Status icons: the octopus with a dot in the corner, one per badge key (badge_from in menu.blood). The dot
 # has one segment per runner (left = first): g green (building), r red (idle, last build
 # failed), i gray (idle). "off" is a hollow ring.
 status_icon() {

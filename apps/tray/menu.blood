@@ -1,0 +1,248 @@
+/// What the menu and the status icon show, from the files the dispatcher and its slots
+/// keep in logs/ (see serve.blood and slot.blood). `runner-octopus --menu` and
+/// `--badge` print the same, for tests.
+namespace tray
+
+pub const TAG_RUNNER: i64 = 1
+pub const TAG_LOGIN: i64 = 3
+pub const TAG_LOGS: i64 = 4
+pub const TAG_SETTINGS: i64 = 5
+pub const TAG_JOURNAL: i64 = 6
+pub const TAG_QUIT: i64 = 9
+
+@derive(Eq)
+pub enum MenuEntry {
+    /// A disabled line of text.
+    Title { text: str },
+    Sep,
+    Action { tag: i64, text: str },
+    /// Opens `url` (always https://github.com/...).
+    Link { text: str, url: str },
+    /// Starts a submenu; `End` goes back to the top menu.
+    Sub { text: str },
+    End,
+}
+
+/// A busy slot, as its files show it.
+pub struct SlotLine { pub repo: str, pub state: str, pub job: str, pub since: i64, pub url: str }
+
+/// One finished build (a line of history.jsonl).
+@derive(std.Json) pub struct Build {
+    pub started: i64 = 0
+    pub finished: i64 = 0
+    pub repo: str = ""
+    pub result: str = ""
+    pub url: str = ""
+    pub workflow: str = ""
+    pub job: str = ""
+}
+
+/// Everything the menu depends on.
+pub struct MenuView {
+    pub on: bool
+    pub quitting: bool
+    pub draining: bool
+    pub error: str
+    pub settings: Settings
+    pub slots: Vec<SlotLine>
+    /// Newest first.
+    pub builds: Vec<Build>
+    pub now: i64
+}
+
+pub fn human_duration(s: i64) -> str {
+    if s >= 3600 { return "${s / 3600}h ${pad2(s % 3600 / 60)}m" }
+    if s >= 60 { return "${s / 60}m ${pad2(s % 60)}s" }
+    "${s}s"
+}
+
+priv fn pad2(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn result_mark(r: str) -> str {
+    match r {
+        "Succeeded" => "✅"
+        "Failed" => "❌"
+        "Canceled" => "⊘"
+        "Cancelled" => "⊘"
+        "Denied" => "⛔"
+        "NoJob" => "·"
+        _ => "⚠️"
+    }
+}
+
+priv fn short_repo(repo: str) -> str {
+    let p = repo.split_once("/") catch { std.NotFound { .. } => return repo.clone() }
+    p.after.clone()
+}
+
+priv fn cut(s: str, n: u64) -> str {
+    let out = ""
+    let k: u64 = 0
+    for c in s.chars() {
+        if k >= n { break }
+        out.push_char(c)
+        k += 1
+    }
+    out
+}
+
+/// The menu. `when` formats a build's finish time ("Dec 30 23:40").
+pub fn menu_from(v: MenuView, when: |i64| -> str) -> Vec<MenuEntry> {
+    let m: Vec<MenuEntry> = []
+    let s = v.settings
+    if v.on { m.push(.Title { text: "Runner: on, serving ${s.repos.len()} repos" }) }
+    else if v.quitting { m.push(.Title { text: "Quitting: waiting for the jobs to finish" }) }
+    else { m.push(.Title { text: "Runner: off" }) }
+    if !v.error.is_empty() && !v.on { m.push(.Title { text: "⚠️ ${cut(v.error, 200)}" }) }
+    if v.draining && v.on { m.push(.Title { text: "Finishing running jobs; no new ones start" }) }
+    m.push(.Title { text: "${s.vm_count} × VM: ${s.vm_cpu} CPU, ${s.vm_memory_gb} GB RAM, ${s.vm_disk_gb} GB disk, net ${s.network}" })
+    for sl in v.slots {
+        let repo = short_repo(sl.repo)
+        if sl.state == "running" {
+            let text = "▶ $repo · ${cut(sl.job, 60)} · ${human_duration(v.now - sl.since)}"
+            if sl.url.starts_with("https://github.com/") { m.push(.Link { text, url: sl.url.clone() }) } else { m.push(.Title { text }) }
+        } else if sl.state == "waiting" {
+            m.push(.Title { text: "… $repo · waiting for its job" })
+        } else {
+            m.push(.Title { text: "… $repo · starting a fresh VM" })
+        }
+    }
+    if v.slots.is_empty() && v.on { m.push(.Title { text: "Idle, waiting for jobs" }) }
+    m.push(.Sep)
+    m.push(.Sub { text: "Recent builds" })
+    for b in v.builds {
+        let names: Vec<str> = []
+        if !b.workflow.is_empty() { names.push(b.workflow.clone()) }
+        if !b.job.is_empty() { names.push(b.job.clone()) }
+        let title = if names.is_empty() { "(no job)" } else { join(names, " / ") }
+        let text = "${result_mark(b.result)} ${when(b.finished)}  ${short_repo(b.repo)} · ${cut(title, 60)} · ${human_duration(b.finished - b.started)}"
+        if b.url.starts_with("https://github.com/") { m.push(.Link { text, url: b.url.clone() }) }
+        else { m.push(.Title { text: "$text (${b.result})" }) }
+    }
+    if v.builds.is_empty() { m.push(.Title { text: "No builds yet" }) }
+    m.push(.End)
+    m.push(.Sep)
+    let stop = if v.slots.is_empty() { "Stop runner" } else { "Stop runner…" }
+    m.push(.Action { tag: TAG_RUNNER, text: if v.on { stop } else { "Start runner" } })
+    m.push(.Action { tag: TAG_LOGIN, text: "Start at login" })
+    m.push(.Action { tag: TAG_SETTINGS, text: "Settings…" })
+    m.push(.Action { tag: TAG_JOURNAL, text: "Open journal" })
+    m.push(.Action { tag: TAG_LOGS, text: "Open logs folder" })
+    m.push(.Sep)
+    m.push(.Action { tag: TAG_QUIT, text: "Quit Runner Octopus" })
+    m
+}
+
+/// The status icon's key: "off", or one letter per VM slot, building ones first. g:
+/// building; idle ones are r if the last build failed, else i (gray).
+pub fn badge_from(v: MenuView) -> str {
+    if !v.on { return "off" }
+    let running: u64 = 0
+    for sl in v.slots { if sl.state == "running" { running += 1 } }
+    let idle = if (v.builds.get_cloned(0) ?? Build {}).result == "Failed" { "r" } else { "i" }
+    let key = ""
+    for k in 0..v.settings.vm_count { key.push(if k < running { "g" } else { idle }) }
+    key
+}
+
+// ---- reading the files ------------------------------------------------------------------
+
+pub fn read_slots(logs: str) -> Vec<SlotLine> needs { std.sys.Fs } {
+    let out: Vec<SlotLine> = []
+    for n in 1..3 {
+        let state = read_or_empty("$logs/slot-$n.state").trim()
+        if state.is_empty() { continue }
+        let f = state.split("\t")
+        let vm = f.get_cloned(1) ?? ""
+        let log = read_or_empty("$logs/$vm.runner.log")
+        let job = ""
+        for line in log.lines() {
+            let p = line.split_once("Running job: ") catch { std.NotFound { .. } => continue }
+            job = p.after.replace("\t", " ").trim()
+            break
+        }
+        let st = if !job.is_empty() { "running" } else if log.contains("Listening for Jobs") { "waiting" } else { "booting" }
+        out.push(SlotLine {
+            repo: f.get_cloned(0) ?? "", state: st, job,
+            since: std.num.parse_i64(f.get_cloned(2) ?? "0") ?? 0,
+            url: read_or_empty("$logs/slot-$n.url").trim(),
+        })
+    }
+    out
+}
+
+/// The last `n` builds, newest first.
+pub fn read_builds(logs: str, n: u64) -> Vec<Build> needs { std.sys.Fs } {
+    let lines = read_or_empty("$logs/history.jsonl").lines()
+    let out: Vec<Build> = []
+    let i = lines.len()
+    while i > 0 && out.len() < n {
+        i -= 1
+        let b = std.json.decode<Build>(lines[i]) catch { std.json.Bad { .. } => continue }
+        out.push(move b)
+    }
+    out
+}
+
+pub fn menu_view() -> MenuView needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let logs = logs_dir()
+    MenuView {
+        on: serve_pid() != 0,
+        quitting: file_exists("$logs/quit-pending"),
+        draining: file_exists("$logs/drain"),
+        error: read_or_empty("$logs/serve.error").replace("\n", " ").trim(),
+        settings: load_settings(),
+        slots: read_slots(logs),
+        builds: read_builds(logs, 12),
+        now: now_secs(),
+    }
+}
+
+/// "Dec 30 23:40" in local time.
+pub fn build_time(secs: i64) -> str needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: secs * 1_000_000_000 }
+    let dt = std.time.local(t) catch { std.sys.IoError { .. } => std.time.at_offset(t, 0) }
+    std.time.format_civil(dt, "%b %d %H:%M")
+}
+
+/// The menu as tab-separated lines (`runner-octopus --menu`).
+pub fn menu_text(entries: [MenuEntry]) -> str {
+    let out = ""
+    for e in entries {
+        match e {
+            .Title { text } => out.push("title\t$text\n")
+            .Sep => out.push("sep\n")
+            .Action { tag, text } => out.push("action\t$tag\t$text\n")
+            .Link { text, url } => out.push("link\t$text\t$url\n")
+            .Sub { text } => out.push("submenu\t$text\n")
+            .End => out.push("end\n")
+        }
+    }
+    out
+}
+
+test "menu: a running build links to its job; recent builds in a submenu" {
+    let v = MenuView {
+        on: true, quitting: false, draining: false, error: "",
+        settings: Settings { repos: ["a/r1", "a/r2"] },
+        slots: [SlotLine { repo: "a/r1", state: "running", job: "build", since: 100, url: "https://github.com/a/r1/actions/runs/1/job/2" }],
+        builds: [Build { started: 0, finished: 65, repo: "a/r2", result: "Failed", url: "https://github.com/a/r2/actions/runs/3", workflow: "CI", job: "test" }],
+        now: 3825,
+    }
+    let text = menu_text(menu_from(v, { t => "T$t" }))
+    assert text.contains("title\tRunner: on, serving 2 repos\n")
+    assert text.contains("link\t▶ r1 · build · 1h 02m\thttps://github.com/a/r1/actions/runs/1/job/2\n")
+    assert text.contains("submenu\tRecent builds\nlink\t❌ T65  r2 · CI / test · 1m 05s\thttps://github.com/a/r2/actions/runs/3\nend\n")
+    assert text.contains("action\t1\tStop runner…\n")
+    assert badge_from(v) == "gr"
+}
+
+test "menu: off, with the reason; badge off" {
+    let v = MenuView { on: false, quitting: false, draining: false, error: "softnet is not setuid root", settings: Settings { vm_count: 1 }, slots: [], builds: [], now: 0 }
+    let text = menu_text(menu_from(v, { t => "" }))
+    assert text.contains("title\tRunner: off\ntitle\t⚠️ softnet is not setuid root\n")
+    assert text.contains("title\tNo builds yet\n") && text.contains("action\t1\tStart runner\n")
+    assert badge_from(v) == "off"
+    let idle = MenuView { on: true, quitting: false, draining: false, error: "", settings: Settings { vm_count: 1 }, slots: [], builds: [], now: 0 }
+    assert badge_from(idle) == "i"
+}
