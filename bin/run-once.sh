@@ -63,10 +63,26 @@ record_history() {
     >>"$HISTORY" 2>/dev/null || true
 }
 
+# Stopped (the dispatcher's "Stop now", or a timeout) while the runner is working: stop
+# the runner inside the VM first. On SIGINT it cancels its job and reports that to
+# GitHub, so the job ends at once instead of hanging until GitHub gives up on a runner
+# that vanished with its VM.
+stop_runner_in_guest() {
+  [[ -n "$EXEC_PID" && -n "$TART_PID" ]] || return 0
+  kill -0 "$EXEC_PID" 2>/dev/null || return 0
+  grep -q 'Running job' "$RUNNER_LOG" 2>/dev/null || return 0
+  log "[$REPO] Stopping the runner in $VM_NAME, so it reports its job as cancelled"
+  run_bounded 15 tart exec "$VM_NAME" /usr/bin/pkill -INT -f Runner.Listener >/dev/null 2>&1
+  local i
+  for i in $(seq 1 30); do kill -0 "$EXEC_PID" 2>/dev/null || return 0; sleep 1; done
+  log "[$REPO] The runner did not stop within 30 s"
+}
+
 cleanup() {
   local rc=$?
   set +e
   [[ -n "$WATCH_PID" ]] && kill "$WATCH_PID" 2>/dev/null
+  stop_runner_in_guest
   [[ -n "$JIT_JSON" ]] && record_history "$rc"
   if [[ -n "$CLONED" ]]; then
     destroy_vm "$VM_NAME" && log "Deleted VM $VM_NAME"

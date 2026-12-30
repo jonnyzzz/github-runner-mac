@@ -134,7 +134,7 @@ Approve an external PR in its *Checks* tab or on the run page ("Approve and run"
 | Leftovers between jobs | Each job gets a fresh APFS clone of the golden VM, deleted afterwards. The VM namespace (`ghr-job-*`) is swept on start. |
 | Runner credentials | Single-use JIT config. It reaches the guest over stdin and goes into `ACTIONS_RUNNER_INPUT_JITCONFIG` (not argv). Leftover registrations are deleted, including offline ones after a crash. |
 | Host token | gh's, read at runtime. Used by the dispatcher (Blood's HTTP client, TLS by AWS-LC) and `gh`. Never passed to a VM, never logged. `logs/` is `chmod 700`. |
-| Jobs lost mid-way | If a VM dies, or you end jobs with *Stop now*, the dispatcher cancels the workflow run and posts a commit status saying why, instead of leaving the job hanging on GitHub for ~10 minutes. |
+| Jobs lost mid-way | *Stop now* stops the runner inside the VM first, so GitHub shows the job as cancelled at once. If a VM dies outright, no runner is left to report, so the dispatcher cancels the workflow run and posts a commit status saying why (GitHub itself frees that job only after its own timeout). |
 | macOS permissions | None beyond a login item: no LaunchAgent, no background item, no Keychain or screen access of its own. |
 | VM ↔ VM / host | No shared folders, clipboard, audio or USB. SSH and Screen Sharing are disabled in the golden image, so one VM can't log into another with the image's `admin/admin`. Network: see below. |
 | Runaway jobs | `IDLE_TIMEOUT` with no job, `JOB_TIMEOUT` overall, bounded `tart exec`/`stop`, and verified deletion. |
@@ -184,8 +184,9 @@ The menu shows:
   **Open logs folder**, **Quit**.
 
 **Stopping or quitting with jobs running** asks first: *finish them* (no new jobs start;
-the runner stops, or the app quits, once they are done) or *end them now* (their VMs are
-deleted, and their runs are cancelled on GitHub with a note on the commit). The app
+the runner stops, or the app quits, once they are done) or *end them now*: the runner
+inside each VM is stopped first, so it reports its job to GitHub as cancelled right away,
+and then the VM is deleted. The app
 remembers whether the runner was on: the next launch starts it again.
 
 **Journal.** `logs/journal.log` records what the dispatcher did: the jobs it saw (by ID),

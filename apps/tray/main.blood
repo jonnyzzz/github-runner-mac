@@ -339,7 +339,7 @@ priv fn jobs_text(n: u64) -> str { if n == 1 { "1 job is" } else { "$n jobs are"
 priv fn stop_runner() needs { Cocoa, std.sys.Env, std.sys.Fs } {
     let busy = busy_slots()
     if busy == 0 { runner_off(true); return }
-    let info = "Ending them now cancels their workflow runs on GitHub, with a note on the commit."
+    let info = "Ending them now stops their runners, and GitHub shows those jobs as cancelled."
     match ask("${jobs_text(busy)} running on this Mac", info, "Stop when they finish", "Stop now") {
         0 => runner_off(false)
         1 => runner_off(true)
@@ -358,7 +358,7 @@ priv fn quit(sender: Obj) needs { Cocoa, std.sys.Env, std.sys.Fs, std.sys.Proces
         Cocoa.terminate(app, sender)
         return
     }
-    let info = "Runner Octopus runs the runner: it stops when the app quits. Ending the jobs now cancels their workflow runs on GitHub, with a note on the commit."
+    let info = "Runner Octopus runs the runner: it stops when the app quits. Ending the jobs now stops their runners, and GitHub shows those jobs as cancelled."
     match ask("${jobs_text(busy)} running on this Mac", info, "Quit when they finish", "Quit now") {
         0 => { touch("$logs/drain"); touch("$logs/quit-pending") }
         1 => { touch("$logs/stop"); touch("$logs/quit-pending") }
