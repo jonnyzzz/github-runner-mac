@@ -21,7 +21,7 @@ blood-octopus menu bar app to watch and control them.
   └──────────────▲───────────────────┘                    │       1. JIT config (single-use runner)│
                  │ exactly one job                        │       2. tart clone golden → ghr-job-… │
   ┌──────────────┴───────────────────────────┐            │       3. tart run --no-graphics        │
-  │ VM ghr-job-1-…  (macOS 27 guest)         │◄───────────┤       4. install + verify guard hook   │
+  │ VM ghr-job-1-…  (macOS 15 guest)         │◄───────────┤       4. install + verify guard hook   │
   │   job-started hook: re-checks the run,   │            │       5. tart exec: runner, one job    │
   │   kills + powers off the VM if refused   │            │       6. record build, delete VM       │
   │   job steps run HERE only                │            │ golden VM "gh-runner-golden": never    │
@@ -47,9 +47,10 @@ A job must ask for the `tart` label (`REQUIRED_LABEL`), and all its labels must 
 `RUNNER_LABELS`. In a matrix, put the label list in the matrix value, for example
 `runner: [self-hosted, macOS, ARM64, tart]` with `runs-on: ${{ matrix.runner }}`.
 
-The VM is `ghcr.io/cirruslabs/macos-golden-gate-base` (macOS 27, Apple Silicon, 4 CPUs,
-16 GB, a 120 GB disk with about 70 GB free): Homebrew, git, gh, jq, Python and the Xcode
-**Command Line Tools**, but **no Xcode.app** (see *Known differences*).
+The VM is `ghcr.io/cirruslabs/macos-sequoia-base`: **macOS 15**, like GitHub's `macos-15`.
+It has Apple Silicon, 4 CPUs, 16 GB and a 120 GB disk with about 85 GB free; Homebrew, git,
+gh, jq, Python and the Xcode **Command Line Tools**, but **no Xcode.app** (see *Known
+differences*).
 
 ## Setup
 
@@ -105,7 +106,7 @@ Approve an external PR in its *Checks* tab or on the run page ("Approve and run"
 | Leftovers between jobs | Each job gets a fresh APFS clone of the golden VM, deleted afterwards. The VM namespace (`ghr-job-*`) is swept on start. |
 | Runner credentials | Single-use JIT config. It reaches the guest over stdin and goes into `ACTIONS_RUNNER_INPUT_JITCONFIG` (not argv). Leftover registrations are deleted, including offline ones after a crash. |
 | Host token | Used only by `gh` child processes. Never exported to the VM. `GH_DEBUG` is unset, so HTTP bodies are never logged. `logs/` is `chmod 700`. |
-| VM ↔ VM / host | No shared folders, clipboard, audio or USB. SSH and Screen Sharing are disabled in the golden image, so one VM can't log into another with the image's `admin/admin`. `NET_MODE=softnet` also blocks the host and LAN (see below). |
+| VM ↔ VM / host | No shared folders, clipboard, audio or USB. SSH and Screen Sharing are disabled in the golden image, so one VM can't log into another with the image's `admin/admin`. Network: see below. |
 | Runaway jobs | `IDLE_TIMEOUT` with no job, `JOB_TIMEOUT` overall, bounded `tart exec`/`stop`, and verified deletion. |
 | Golden image updates | `bin/prepare-golden.sh` refreshes a *staging* clone (runner tarball checked against GitHub's SHA-256), validates it, and only then replaces the golden VM. |
 
@@ -113,10 +114,20 @@ The design was audited by Codex (OpenAI). Its findings were fixed in `32e218e` a
 `ffdd4b8`, among them a hook that had been installed empty. `bin/test-guard.sh` now
 covers the guard.
 
-**Softnet (recommended for untrusted code).** With the default `NET_MODE=nat`, a VM can
-reach services listening on the host's `192.168.64.1`. `NET_MODE=softnet` restricts VMs
-to the internet. It needs a one-time privileged setup of Tart's `softnet` helper (see
-`brew info openai/tools/softnet` and https://tart.run/faq/).
+**Network: use softnet.** With the default `NET_MODE=nat`, a job VM can reach whatever the
+host can: services on the host (`192.168.64.1`), your LAN, and your **Tailscale/VPN
+networks** (verified: the tailnet's DNS `100.100.100.100` answers from a job VM). The VM also
+inherits the host's DNS search domain. `NET_MODE=softnet` limits VMs to the internet. It
+blocks the private ranges, plus `SOFTNET_BLOCK` (default: Tailscale's `100.64.0.0/10` and
+link-local). `bin/smoke-test.sh` prints what a VM can reach. Softnet runs as root through its
+setuid bit, which needs a one-time setup, repeated after every `brew upgrade softnet`:
+
+```bash
+sudo chown root "$(readlink -f "$(command -v softnet)")"
+sudo chmod u+s  "$(readlink -f "$(command -v softnet)")"
+```
+
+In softnet mode, the dispatcher refuses to start without it.
 
 ## Runner Octopus (menu bar app)
 
@@ -171,7 +182,12 @@ dispatcher counts.
 
 - No Xcode.app, only the Command Line Tools. Add Xcode with a `macos-runner:<os>` or
   `macos-<os>-xcode:N` base image (much larger), or install it in `guest/refresh-guest.sh`.
-- Newer Homebrew tools than GitHub's images, for example Python 3.15 and OpenSSL 4.
+- **Why macOS 15 and not 27.** On the macOS 27 image, Homebrew's tools are built for
+  macOS 27. In a VM, every lookup of a *local* name from such a binary stalls for 35 s:
+  the machine's hostname, or a reverse lookup of `127.0.0.1`. Internet names resolve
+  normally, and binaries built for older macOS (system Python, Node) are not affected. It
+  broke redvig's tests: Python's `HTTPServer` calls `socket.getfqdn()` when it starts. The
+  same suite passes on macOS 15 (31/31), whose Homebrew bottles are built for macOS 15.
 - The base image has only ~7 GB free. `VM_DISK_GB` (default 120) grows the golden disk.
   `guest/refresh-guest.sh` grows the APFS container to fill it, and `bin/smoke-test.sh`
   fails below 30 GB free. A full disk shows up as odd test failures: servers that "did not

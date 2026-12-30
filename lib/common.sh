@@ -25,7 +25,7 @@ source "$CONFIG_FILE"
 # Namespace of everything this tool creates: VMs "<prefix>-job-*", "<prefix>-smoke-*",
 # runner names "<prefix>-<host>-*". Only VMs in that namespace are ever deleted.
 : "${RUNNER_NAME_PREFIX:=ghr}"
-: "${BASE_IMAGE:=ghcr.io/cirruslabs/macos-golden-gate-base:latest}"
+: "${BASE_IMAGE:=ghcr.io/cirruslabs/macos-sequoia-base:latest}"
 : "${GOLDEN_VM:=gh-runner-golden}"
 : "${VM_CPU:=4}"
 : "${VM_MEMORY_MB:=16384}"
@@ -156,7 +156,25 @@ wait_for_agent() {
   done
 }
 
-net_args() { [[ "$NET_MODE" == "softnet" ]] && echo "--net-softnet" || true; }
+# Softnet restricts a VM to the internet: it blocks private IPv4 ranges (RFC 1918, so the
+# host's LAN and the other VMs) and, with SOFTNET_BLOCK, also the CGNAT range used by
+# Tailscale (100.64.0.0/10) and link-local. With nat, a VM reaches all of those via the host.
+: "${SOFTNET_BLOCK:=100.64.0.0/10,169.254.0.0/16}"
+net_args() {
+  [[ "$NET_MODE" == "softnet" ]] || return 0
+  echo "--net-softnet"
+  [[ -n "$SOFTNET_BLOCK" ]] && echo "--net-softnet-block=$SOFTNET_BLOCK"
+  return 0
+}
+
+# softnet_ready: Tart runs softnet (a packet filter) as root through its setuid bit. Without
+# it, every VM start would fail in the non-interactive service; a Homebrew upgrade resets it.
+softnet_ready() {
+  local bin; bin="$(command -v softnet)" || return 1
+  bin="$(readlink -f "$bin")"
+  [[ "$(stat -f '%Su' "$bin")" == root && -u "$bin" ]]
+}
+SOFTNET_SETUP_HINT='sudo chown root "$(readlink -f "$(command -v softnet)")" && sudo chmod u+s "$(readlink -f "$(command -v softnet)")"'
 
 # Common `tart run` flags: headless, no host clipboard/audio/USB, no shared dirs.
 TART_RUN_FLAGS=(--no-graphics --no-audio --no-clipboard --no-usb-accessories)

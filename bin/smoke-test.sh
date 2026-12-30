@@ -4,6 +4,7 @@
 source "$(dirname "$0")/../lib/common.sh"
 LOG_TAG=smoke
 require_tools
+if [[ "$NET_MODE" == softnet ]] && ! softnet_ready; then die "softnet is not setuid root; run once: $SOFTNET_SETUP_HINT"; fi
 vm_exists "$GOLDEN_VM" || die "golden VM $GOLDEN_VM missing: run bin/prepare-golden.sh"
 
 VM_NAME="${RUNNER_NAME_PREFIX}-smoke-$(date +%s)-$RANDOM"
@@ -32,6 +33,10 @@ tart exec "$VM_NAME" /bin/bash -lc '
   free_gb=$(df -g / | tail -1 | awk "{print \$4}"); echo "disk: ${free_gb} GB free"
   [ "$free_gb" -ge 30 ] || { echo "disk: less than 30 GB free (grow it: VM_DISK_GB + bin/prepare-golden.sh)"; exit 1; }
   if nc -z -G 3 127.0.0.1 22 2>/dev/null; then echo "ssh: LISTENING (expected off)"; exit 1; else echo "ssh: off"; fi
+  # What a job VM can reach besides the internet (softnet blocks these; nat does not).
+  reach() { nc -z -G 3 "$1" "$2" >/dev/null 2>&1 && echo reachable || echo blocked; }
+  echo "host 192.168.64.1:53: $(reach 192.168.64.1 53)  tailscale 100.100.100.100:53: $(reach 100.100.100.100 53)"
+  if [[ "$2" == softnet && "$(reach 100.100.100.100 53)" == reachable ]]; then echo "softnet does not block 100.64.0.0/10"; exit 1; fi
   test ! -e ~/.runner-guard/job.json || { echo "leftover job data in golden"; exit 1; }
-' _ "$GUEST_RUNNER_DIR" || die "guest checks failed"
+' _ "$GUEST_RUNNER_DIR" "$NET_MODE" || die "guest checks failed"
 log "Smoke test passed"

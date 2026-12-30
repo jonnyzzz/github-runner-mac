@@ -12,6 +12,9 @@
 source "$(dirname "$0")/../lib/common.sh"
 LOG_TAG=dispatcher
 require_tools
+if [[ "$NET_MODE" == softnet ]] && ! softnet_ready; then
+  die "NET_MODE=softnet, but softnet is not setuid root (a Homebrew upgrade resets it). Run once: $SOFTNET_SETUP_HINT"
+fi
 (( RUNNER_COUNT >= 1 && RUNNER_COUNT <= 2 )) || die "RUNNER_COUNT must be 1 or 2"
 
 # One dispatcher per checkout.
