@@ -12,7 +12,10 @@ jobs:
     runs-on: [self-hosted, macOS, tart]
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      # v7: supports SHA-256 repositories (this one is).
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Where am I
         run: |
           sw_vers
