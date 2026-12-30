@@ -7,7 +7,7 @@
 #   ctl.sh login on|off|status   start the tray app at login
 #   ctl.sh install-tray APP  install a built tray .app to ~/Applications, enable login, launch it
 #   ctl.sh menu              the tray menu, ready to render (see below)
-#   ctl.sh badge             short text next to the tray icon ("" idle, "●" while a build runs, "off")
+#   ctl.sh badge             status icon key: off | g, r, i per runner (see cmd_badge)
 #   ctl.sh do TAG            run the menu action with that tag
 #
 # Output formats (TAB-separated):
@@ -173,10 +173,19 @@ cmd_menu() {
 }
 
 cmd_badge() {
+  # Which status icon to show (apps/tray/build.sh renders one per key): "off", or one
+  # letter per runner (RUNNER_COUNT), building ones first. g: building; idle ones are
+  # r if the last finished build failed, else i (gray).
   local status; status="$(cmd_status)"
   if ! grep -q $'^service\ton' <<<"$status"; then echo "off"; return; fi
-  # A dot while any build is running; how many is in the menu.
-  if grep -q $'^slot\t[0-9]*\trunning\t' <<<"$status"; then echo "●"; else echo ""; fi
+  local n="$RUNNER_COUNT" busy idle=i key="" k
+  busy="$(grep -c $'^slot\t[0-9]*\trunning\t' <<<"$status" || true)"
+  (( busy > n )) && busy=$n
+  [[ "$(cmd_history 1 | cut -f6)" == Failed ]] && idle=r
+  for (( k = 0; k < n; k++ )); do
+    if (( k < busy )); then key="${key}g"; else key="${key}${idle}"; fi
+  done
+  echo "$key"
 }
 
 cmd_do() {

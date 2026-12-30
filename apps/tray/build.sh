@@ -16,6 +16,28 @@ blood build tray.main -o "$APP/Contents/MacOS/runner-octopus"
 
 # Menu bar icon: 18 pt, drawn at 2x.
 sips -s format png -z 36 36 icon/octopus.svg --out "$APP/Contents/Resources/octopus.png" >/dev/null
+
+# Status icons: the octopus with a dot in the corner, one per `ctl.sh badge` key. The dot
+# has one segment per runner (left = first): g green (building), r red (idle, last build
+# failed), i gray (idle). "off" is a hollow ring.
+status_icon() {
+  local key="$1" dot="" color
+  local -a half=("M50 38 A12 12 0 0 0 50 62 Z" "M50 38 A12 12 0 0 1 50 62 Z")
+  if [[ "$key" == off ]]; then
+    dot='<circle cx="50" cy="50" r="10.5" fill="#ffffff" stroke="#8e8e93" stroke-width="4"/>'
+  else
+    dot='<circle cx="50" cy="50" r="14" fill="#ffffff"/>'
+    for (( k = 0; k < ${#key}; k++ )); do
+      case "${key:k:1}" in g) color="#2fb344" ;; r) color="#e03131" ;; *) color="#8e8e93" ;; esac
+      if (( ${#key} == 1 )); then dot+="<circle cx=\"50\" cy=\"50\" r=\"12\" fill=\"$color\"/>"
+      else dot+="<path d=\"${half[k]}\" fill=\"$color\"/>"; fi
+    done
+  fi
+  sed "s|</svg>|$dot</svg>|" icon/octopus.svg >"$OUT/status-$key.svg"
+  sips -s format png -z 36 36 "$OUT/status-$key.svg" --out "$APP/Contents/Resources/status-$key.png" >/dev/null
+  rm "$OUT/status-$key.svg"
+}
+for key in off g r i gg gr gi rr ii; do status_icon "$key"; done
 # App icon for Finder.
 iconset="$OUT/AppIcon.iconset"; mkdir -p "$iconset"
 for s in 16 32 128 256 512; do

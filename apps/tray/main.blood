@@ -3,7 +3,7 @@
 /// A blood-red octopus in the menu bar. Its menu shows what the runner is doing and the
 /// recent builds, starts and stops the runner, and turns "Start at login" on and off.
 /// All logic lives in `bin/ctl.sh`: the app renders the menu that `ctl.sh menu` prints,
-/// runs `ctl.sh do TAG` for a click, and shows `ctl.sh badge` next to the icon.
+/// runs `ctl.sh do TAG` for a click, and shows the status icon `ctl.sh badge` names.
 ///
 /// The app keeps no state of its own. AppKit holds the objects; every callback reads
 /// what it needs from its arguments (the menu, the clicked item, the timer).
@@ -201,13 +201,15 @@ priv fn add_title(menu: Obj, text: str, empty: Obj) needs { Cocoa, objc.Runtime 
     Cocoa.release(item)
 }
 
-/// Sets the text next to the icon from `ctl.sh badge`.
+/// Shows the status icon named by `ctl.sh badge`: the octopus with a dot, one segment per
+/// runner (see cmd_badge in bin/ctl.sh and status_icon in build.sh).
 priv fn update_badge(status_item: Obj) needs { Cocoa, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let badge = ctl(["badge"]).trim()
-    let text = if badge.is_empty() { "" } else { " $badge" }
-    let title = ns_str(text)
-    Cocoa.set_title(Cocoa.button(status_item), title)
-    Cocoa.release(title)
+    let key = ctl(["badge"]).trim()
+    let file = if key.is_empty() { "octopus" } else { "status-$key" }
+    if load_icon(file) is .Some(icon) {
+        Cocoa.set_image(Cocoa.button(status_item), icon)
+        Cocoa.release(icon)
+    }
 }
 
 // ---- callbacks (Objective-C methods of RunnerOctopusController) --------------------
@@ -264,9 +266,10 @@ priv fn register_controller() -> objc.ObjcClass needs { Cocoa, objc.Runtime } {
     cls
 }
 
-/// The octopus: the app bundle's Resources/octopus.png, else the checkout's copy.
-priv fn load_icon() -> Option<Obj> needs { Cocoa, std.sys.Env, std.sys.Fs } {
-    let name = ns_str("octopus")
+/// The app bundle's Resources/FILE.png as an 18 pt image; without it (the binary run
+/// outside its bundle), the checkout's build/octopus.png.
+priv fn load_icon(file: str) -> Option<Obj> needs { Cocoa, std.sys.Env, std.sys.Fs } {
+    let name = ns_str(file)
     let ext = ns_str("png")
     let path = Cocoa.path_for_resource(Cocoa.main_bundle(Cocoa.ns_bundle()), name, ext)
     Cocoa.release(name)
@@ -286,7 +289,7 @@ pub fn main() -> u8 {
 
         let item = Cocoa.status_item_with_length(Cocoa.system_status_bar(Cocoa.ns_status_bar()), NS_VARIABLE_STATUS_ITEM_LENGTH)
         let button = Cocoa.button(item)
-        if load_icon() is .Some(icon) { Cocoa.set_image(button, icon) } else {
+        if load_icon("octopus") is .Some(icon) { Cocoa.set_image(button, icon) } else {
             let t = ns_str("🐙")
             Cocoa.set_title(button, t)
         }

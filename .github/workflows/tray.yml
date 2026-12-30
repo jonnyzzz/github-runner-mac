@@ -50,11 +50,15 @@ jobs:
           printf 'GITHUB_REPOS="jonnyzzz/github-runner-mac jonnyzzz/redvig jonnyzzz/ratchet-ide jonnyzzz/jo-keyring"\nALLOWED_ACTORS=nobody\nVM_DISK_GB=120\nNET_MODE=softnet\n' > config.env
           apps/tray/demo/seed.sh "$PWD"
           bin/ctl.sh menu
-          [ "$(bin/ctl.sh badge)" = "●" ]
+          # 2 runners, one building, last build passed: dot half green, half gray.
+          [ "$(bin/ctl.sh badge)" = gi ]
           open --env GITHUB_RUNNER_MAC_ROOT="$PWD" --env RUNNER_OCTOPUS_OPEN_MENU=1 "apps/tray/build/Runner Octopus.app"
           sleep 8
           screencapture -x /tmp/screen-demo.png
-          screencapture -x -R 384,0,640,384 /tmp/menu.png
+          # Crop to the app's own windows (icon + open menu), nothing else on screen.
+          rect="$(swift apps/tray/demo/window-bounds.swift "$(pgrep -x runner-octopus)")"
+          echo "menu bounds: $rect"
+          screencapture -x -R "$rect" /tmp/menu.png
           pkill -x runner-octopus
       - name: Package
         run: |

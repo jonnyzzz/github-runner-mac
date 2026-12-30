@@ -1,5 +1,3 @@
-{"started":1798645846,"finished":1798646209,"repo":"jonnyzzz/redvig","workflow":"CI","job":"cli","result":"Failed","url":"https://github.com/jonnyzzz/redvig/actions/runs/52777828845"}
-{"started":1798649951,"finished":1798649989,"repo":"jonnyzzz/github-runner-mac","workflow":"runner self-test","job":"vm","result":"Succeeded","url":"https://github.com/jonnyzzz/github-runner-mac/actions/runs/52797224600"}
 {"started":1798649952,"finished":1798650021,"repo":"jonnyzzz/github-runner-mac","workflow":"tray app","job":"build","result":"Succeeded","url":"https://github.com/jonnyzzz/github-runner-mac/actions/runs/52797225414"}
 {"started":1798650000,"finished":1798650617,"repo":"jonnyzzz/redvig","workflow":"CI","job":"cli","result":"Succeeded","url":"https://github.com/jonnyzzz/redvig/actions/runs/52777828845"}
 {"started":1798650697,"finished":1798651981,"repo":"jonnyzzz/redvig","workflow":"CI","job":"cli","result":"Succeeded","url":"https://github.com/jonnyzzz/redvig/actions/runs/52799569101"}
