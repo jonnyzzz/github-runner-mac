@@ -12,7 +12,7 @@ blood-octopus menu bar app to watch and control them.
   start-at-login on and off.
 
 <p align="center">
-  <img src="docs/runner-octopus.png" width="451" alt="Runner Octopus: the menu bar octopus with a half-green, half-gray dot, and its menu: runner on, 2 VMs, a redvig build running for 12 minutes, Stop runner, Start at login, Open logs folder, and the recent builds">
+  <img src="docs/runner-octopus.png" width="439" alt="Runner Octopus: the menu bar octopus with a half-green, half-gray dot, and its menu: runner on, 2 VMs, a redvig build running for 12 minutes, Stop runner, Start at login, Open logs folder, and the recent builds">
 </p>
 
 ```
