@@ -6,11 +6,16 @@
 #   ctl.sh service on|off    install+start / stop+uninstall the dispatcher LaunchAgent
 #   ctl.sh login on|off|status   start the tray app at login
 #   ctl.sh install-tray APP  install a built tray .app to ~/Applications, enable login, launch it
+#   ctl.sh menu              the tray menu, ready to render (see below)
+#   ctl.sh badge             short text next to the tray icon ("" idle, "1", "2", "off")
+#   ctl.sh do TAG            run the menu action with that tag
 #
 # Output formats (TAB-separated):
 #   status:  "service<TAB>on|off<TAB>pid"
 #            "slot<TAB>N<TAB>booting|waiting|running<TAB>repo<TAB>job<TAB>since-epoch"
 #   history: "build<TAB>finished-epoch<TAB>seconds<TAB>repo<TAB>workflow / job<TAB>result<TAB>url"
+#   menu:    "title<TAB>text" (disabled line), "sep", "action<TAB>tag<TAB>text<TAB>checked(0|1)",
+#            "link<TAB>text<TAB>https-url"
 source "$(dirname "$0")/../lib/common.sh"
 LOG_TAG=ctl
 
@@ -110,7 +115,81 @@ cmd_install_tray() {
   log "Installed $APP_DIR; starts at login (toggle in its menu)"
 }
 
+human_duration() {
+  local s="$1"
+  if (( s >= 3600 )); then printf '%dh %02dm' $((s / 3600)) $((s % 3600 / 60))
+  elif (( s >= 60 )); then printf '%dm %02ds' $((s / 60)) $((s % 60))
+  else printf '%ds' "$s"; fi
+}
+
+result_mark() {
+  case "$1" in
+    Succeeded) echo "✅" ;; Failed) echo "❌" ;; Canceled|Cancelled) echo "⊘" ;;
+    Denied) echo "⛔" ;; NoJob) echo "·" ;; *) echo "⚠️" ;;
+  esac
+}
+
+# Menu tags: 1 start/stop service, 3 toggle start-at-login, 4 open logs folder,
+# 9 quit (handled by the app itself).
+cmd_menu() {
+  local status service now line kind slot state repo job since busy=0
+  status="$(cmd_status)"; now="$(date +%s)"
+  service="$(awk -F'\t' '$1 == "service" {print $2}' <<<"$status")"
+  if [[ "$service" == on ]]; then printf 'title\tRunner: on, serving %s repos\n' "$(wc -w <<<"$GITHUB_REPOS" | tr -d ' ')"
+  else printf 'title\tRunner: off\n'; fi
+  while IFS=$'\t' read -r kind slot state repo job since; do
+    [[ "$kind" == slot ]] || continue
+    busy=$((busy + 1))
+    case "$state" in
+      running) printf 'title\t▶ %s · %s · %s\n' "${repo#*/}" "${job:0:60}" "$(human_duration $((now - since)))" ;;
+      waiting) printf 'title\t… %s · waiting for its job\n' "${repo#*/}" ;;
+      *)       printf 'title\t… %s · starting a fresh VM\n' "${repo#*/}" ;;
+    esac
+  done <<<"$status"
+  (( busy == 0 )) && [[ "$service" == on ]] && printf 'title\tIdle, waiting for jobs\n'
+  echo sep
+  if [[ "$service" == on ]]; then
+    if (( busy > 0 )); then printf 'action\t1\tStop runner (cancels %d running)\t0\n' "$busy"
+    else printf 'action\t1\tStop runner\t0\n'; fi
+  else printf 'action\t1\tStart runner\t0\n'; fi
+  printf 'action\t3\tStart at login\t%s\n' "$([[ -f "$TRAY_PLIST" ]] && echo 1 || echo 0)"
+  printf 'action\t4\tOpen logs folder\t0\n'
+  echo sep
+  printf 'title\tRecent builds\n'
+  local any=0 finished secs title result url when
+  while IFS=$'\t' read -r kind finished secs repo title result url; do
+    [[ "$kind" == build ]] || continue
+    any=1
+    when="$(date -r "$finished" '+%b %d %H:%M')"
+    line="$(result_mark "$result") $when  ${repo#*/} · ${title:0:60} · $(human_duration "$secs")"
+    if [[ "$url" == https://github.com/* ]]; then printf 'link\t%s\t%s\n' "$line" "$url"
+    else printf 'title\t%s (%s)\n' "$line" "$result"; fi
+  done < <(cmd_history 12)
+  (( any )) || printf 'title\tNo builds yet\n'
+  echo sep
+  printf 'action\t9\tQuit Runner Octopus\t0\n'
+}
+
+cmd_badge() {
+  local status; status="$(cmd_status)"
+  if ! grep -q $'^service\ton' <<<"$status"; then echo "off"; return; fi
+  local n; n="$(grep -c '^slot' <<<"$status" || true)"
+  if (( n > 0 )); then echo "$n"; else echo ""; fi
+}
+
+cmd_do() {
+  case "${1:-}" in
+    1) if launchctl print "gui/$UID/$SERVICE_LABEL" >/dev/null 2>&1; then cmd_service off; else cmd_service on; fi ;;
+    3) if [[ -f "$TRAY_PLIST" ]]; then cmd_login off; else cmd_login on; fi ;;
+    4) open "$LOG_DIR" ;;
+    *) die "unknown action '${1:-}'" ;;
+  esac
+}
+
 case "${1:-}" in
+  menu)         cmd_menu ;;
+  badge)        cmd_badge ;;
+  do)           cmd_do "${2:-}" ;;
   status)       cmd_status ;;
   history)      cmd_history "${2:-15}" ;;
   service)      cmd_service "${2:-}" ;;

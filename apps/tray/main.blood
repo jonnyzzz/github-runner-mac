@@ -1,0 +1,312 @@
+/// Runner Octopus: the menu bar app of github-runner-mac.
+///
+/// A blood-red octopus in the menu bar. Its menu shows what the runner is doing and the
+/// recent builds, starts and stops the runner, and turns "Start at login" on and off.
+/// All logic lives in `bin/ctl.sh`: the app renders the menu that `ctl.sh menu` prints,
+/// runs `ctl.sh do TAG` for a click, and shows `ctl.sh badge` next to the icon.
+///
+/// The app keeps no state of its own. AppKit holds the objects; every callback reads
+/// what it needs from its arguments (the menu, the clicked item, the timer).
+namespace tray
+
+/// An Objective-C object pointer. The app is long-lived: objects it keeps (status item,
+/// menu, controller) live as long as the process; per-menu items are released after the
+/// menu took them.
+@derive(Copy)
+@repr(transparent) pub struct Obj { priv raw: u64 }
+
+priv const NS_UTF8_STRING_ENCODING: u64 = 4u64
+priv const NS_VARIABLE_STATUS_ITEM_LENGTH: f64 = -1.0
+priv const NS_APPLICATION_ACTIVATION_POLICY_ACCESSORY: i64 = 1
+priv const NS_CONTROL_STATE_ON: i64 = 1
+priv const TAG_QUIT: i64 = 9
+priv const TAG_LINK: i64 = 1000
+
+priv extern service Cocoa {
+    @objc_class("NSObject") fn ns_object() -> objc.ObjcClass
+    @objc_class("NSApplication") fn ns_application() -> objc.ObjcClass
+    @objc_class("NSStatusBar") fn ns_status_bar() -> objc.ObjcClass
+    @objc_class("NSImage") fn ns_image() -> objc.ObjcClass
+    @objc_class("NSString") fn ns_string() -> objc.ObjcClass
+    @objc_class("NSMenu") fn ns_menu() -> objc.ObjcClass
+    @objc_class("NSMenuItem") fn ns_menu_item() -> objc.ObjcClass
+    @objc_class("NSURL") fn ns_url() -> objc.ObjcClass
+    @objc_class("NSWorkspace") fn ns_workspace() -> objc.ObjcClass
+    @objc_class("NSTimer") fn ns_timer() -> objc.ObjcClass
+    @objc_class("NSBundle") fn ns_bundle() -> objc.ObjcClass
+
+    @objc("alloc") fn alloc(cls: objc.ObjcClass) -> Obj
+    @objc("new") fn new(cls: objc.ObjcClass) -> Obj
+    @objc("init") fn init(o: Obj) -> Obj
+    @objc("release") fn release(o: Obj)
+
+    @objc("sharedApplication") fn shared_application(cls: objc.ObjcClass) -> Obj
+    @objc("setActivationPolicy:") fn set_activation_policy(app: Obj, policy: i64) -> bool
+    @objc("run") fn run(app: Obj)
+    @objc("terminate:") fn terminate(app: Obj, sender: Obj)
+
+    @objc("systemStatusBar") fn system_status_bar(cls: objc.ObjcClass) -> Obj
+    @objc("statusItemWithLength:") fn status_item_with_length(bar: Obj, length: f64) -> Obj
+    @objc("button") fn button(item: Obj) -> Obj
+    @objc("setMenu:") fn set_menu(item: Obj, menu: Obj)
+    @objc("setImage:") fn set_image(view: Obj, image: Obj)
+    @objc("setTitle:") fn set_title(view: Obj, title: Obj)
+    @objc("setToolTip:") fn set_tool_tip(view: Obj, tip: Obj)
+
+    @objc("initWithContentsOfFile:") fn image_init_with_file(image: Obj, path: Obj) -> Option<Obj>
+    @objc("setSize:") fn set_size(image: Obj, move size: objc.CgSize)
+
+    @objc("initWithBytes:length:encoding:") fn string_init(s: Obj, bytes: [u8], encoding: u64) -> Option<Obj>
+
+    @objc("setDelegate:") fn set_delegate(menu: Obj, delegate: Obj)
+    @objc("setAutoenablesItems:") fn set_autoenables_items(menu: Obj, on: bool)
+    @objc("removeAllItems") fn remove_all_items(menu: Obj)
+    @objc("addItem:") fn add_item(menu: Obj, item: Obj)
+    @objc("separatorItem") fn separator_item(cls: objc.ObjcClass) -> Obj
+    @objc("initWithTitle:action:keyEquivalent:") fn item_init(item: Obj, title: Obj, action: objc.ObjcSel, key: Obj) -> Obj
+    @objc("setTarget:") fn set_target(item: Obj, target: std.ffi.Ptr<u8>)
+    @objc("setTag:") fn set_tag(item: Obj, tag: i64)
+    @objc("tag") fn tag(item: Obj) -> i64
+    @objc("setState:") fn set_state(item: Obj, state: i64)
+    @objc("setEnabled:") fn set_enabled(item: Obj, on: bool)
+    @objc("setRepresentedObject:") fn set_represented_object(item: Obj, o: Obj)
+    @objc("representedObject") fn represented_object(item: Obj) -> Option<Obj>
+
+    @objc("URLWithString:") fn url_with_string(cls: objc.ObjcClass, s: Obj) -> Option<Obj>
+    @objc("fileURLWithPath:") fn file_url_with_path(cls: objc.ObjcClass, path: Obj) -> Obj
+    @objc("sharedWorkspace") fn shared_workspace(cls: objc.ObjcClass) -> Obj
+    @objc("openURL:") fn open_url(ws: Obj, url: Obj) -> bool
+
+    @objc("scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:")
+    fn scheduled_timer(cls: objc.ObjcClass, seconds: f64, target: Obj, sel: objc.ObjcSel, info: Obj, repeats: bool) -> Obj
+    @objc("userInfo") fn user_info(timer: Obj) -> Obj
+    @objc("fire") fn fire(timer: Obj)
+    @objc("performClick:") fn perform_click(button: Obj, sender: Obj)
+
+    @objc("mainBundle") fn main_bundle(cls: objc.ObjcClass) -> Obj
+    @objc("pathForResource:ofType:") fn path_for_resource(bundle: Obj, name: Obj, ext: Obj) -> Option<Obj>
+
+    // The Objective-C runtime, to make RunnerOctopusController without pkg/objc's
+    // class builder (which needs std.Unsafe, held only by local FFI packages like this one).
+    fn allocate_class_pair(superclass: objc.ObjcClass, name: std.ffi.CStr, extra: u64) -> Option<objc.ObjcClass> = "objc_allocateClassPair"
+    fn class_add_method(cls: objc.ObjcClass, sel: objc.ObjcSel, imp: std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Obj) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn register_class_pair(cls: objc.ObjcClass) = "objc_registerClassPair"
+
+    @c_symbol("tray_menu_needs_update") fn menu_needs_update_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("tray_act") fn act_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("tray_tick") fn tick_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Obj) -> ()>
+}
+
+/// A new NSString (+1) with the text of `s`.
+priv fn ns_str(s: str) -> Obj needs { Cocoa } {
+    Cocoa.string_init(Cocoa.alloc(Cocoa.ns_string()), std.bytes.of_str(s), NS_UTF8_STRING_ENCODING)
+        ?? Cocoa.string_init(Cocoa.alloc(Cocoa.ns_string()), std.bytes.of_str("?"), NS_UTF8_STRING_ENCODING) ?? Cocoa.new(Cocoa.ns_string())
+}
+
+priv fn sel(name: str) -> objc.ObjcSel needs { objc.Runtime } {
+    provide { std.mem.Arena } {
+        objc.Runtime.sel_register(std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => std.ffi.cstr_static("description") })
+    }
+}
+
+// ---- ctl.sh ---------------------------------------------------------------------
+
+/// The github-runner-mac checkout: $GITHUB_RUNNER_MAC_ROOT (set by the LaunchAgent), or
+/// the path `ctl.sh install-tray` wrote to Application Support.
+priv fn root_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("GITHUB_RUNNER_MAC_ROOT") is .Some(r) {
+        if !r.is_empty() { return r }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let saved = std.sys.Fs.read_text("$home/Library/Application Support/github-runner-mac/root") catch {
+        std.sys.IoError { .. } => ""
+        std.Malformed { .. } => ""
+    }
+    saved.trim()
+}
+
+/// Output of `bin/ctl.sh ARGS...`, or "" when it fails.
+priv fn ctl(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let root = root_dir()
+    if root.is_empty() { return "" }
+    let cmd = std.sys.command("/bin/bash")
+    let all: Vec<str> = ["$root/bin/ctl.sh"]
+    for a in args { all.push(a.clone()) }
+    cmd.args = all
+    cmd.timeout_ns = 120_000_000_000u64
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return ""
+        std.sys.Nonzero { .. } => return ""
+    }
+    out.stdout
+}
+
+// ---- menu -----------------------------------------------------------------------
+
+/// Rebuilds `menu` from `ctl.sh menu`. `target` is the controller (receiver of `act:`).
+priv fn build_menu(menu: Obj, target: std.ffi.Ptr<u8>) needs { Cocoa, objc.Runtime, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    Cocoa.remove_all_items(menu)
+    let spec = ctl(["menu"])
+    let act = sel("act:")
+    let empty = ns_str("")
+    let lines = spec.lines()
+    if lines.is_empty() {
+        add_title(menu, "Runner Octopus: cannot reach bin/ctl.sh", empty)
+    }
+    for line in lines {
+        let f = line.split("\t")
+        let kind = f.get_cloned(0u64) ?? ""
+        match kind {
+            "sep" => Cocoa.add_item(menu, Cocoa.separator_item(Cocoa.ns_menu_item()))
+            "title" => add_title(menu, f.get_cloned(1u64) ?? "", empty)
+            "action" => {
+                let tag = std.num.parse_i64(f.get_cloned(1u64) ?? "0") catch {
+                    std.Malformed { .. } => 0
+                    std.Overflow { .. } => 0
+                }
+                let title = ns_str(f.get_cloned(2u64) ?? "")
+                let item = Cocoa.item_init(Cocoa.alloc(Cocoa.ns_menu_item()), title, act, empty)
+                Cocoa.release(title)
+                Cocoa.set_target(item, target)
+                Cocoa.set_tag(item, tag)
+                if (f.get_cloned(3u64) ?? "0") == "1" { Cocoa.set_state(item, NS_CONTROL_STATE_ON) }
+                Cocoa.add_item(menu, item)
+                Cocoa.release(item)
+            }
+            "link" => {
+                let title = ns_str(f.get_cloned(1u64) ?? "")
+                let item = Cocoa.item_init(Cocoa.alloc(Cocoa.ns_menu_item()), title, act, empty)
+                Cocoa.release(title)
+                let url = ns_str(f.get_cloned(2u64) ?? "")
+                Cocoa.set_represented_object(item, url)
+                Cocoa.release(url)
+                Cocoa.set_target(item, target)
+                Cocoa.set_tag(item, TAG_LINK)
+                Cocoa.add_item(menu, item)
+                Cocoa.release(item)
+            }
+            _ => {}
+        }
+    }
+    Cocoa.release(empty)
+}
+
+/// A disabled line of text.
+priv fn add_title(menu: Obj, text: str, empty: Obj) needs { Cocoa, objc.Runtime } {
+    let title = ns_str(text)
+    let item = Cocoa.item_init(Cocoa.alloc(Cocoa.ns_menu_item()), title, sel("noop:"), empty)
+    Cocoa.release(title)
+    Cocoa.set_enabled(item, false)
+    Cocoa.add_item(menu, item)
+    Cocoa.release(item)
+}
+
+/// Sets the text next to the icon from `ctl.sh badge`.
+priv fn update_badge(status_item: Obj) needs { Cocoa, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let badge = ctl(["badge"]).trim()
+    let text = if badge.is_empty() { "" } else { " $badge" }
+    let title = ns_str(text)
+    Cocoa.set_title(Cocoa.button(status_item), title)
+    Cocoa.release(title)
+}
+
+// ---- callbacks (Objective-C methods of RunnerOctopusController) --------------------
+
+/// `- (void)menuNeedsUpdate:(NSMenu *)menu` (NSMenuDelegate): fresh menu on every open.
+@c_fn("tray_menu_needs_update")
+pub fn menu_needs_update(this: std.ffi.Ptr<u8>, cmd: objc.ObjcSel, menu: Obj) {
+    provide { Cocoa, objc.Runtime, std.sys.Host } {
+        build_menu(menu, this)
+    }
+}
+
+/// `- (void)act:(NSMenuItem *)sender`: a click on a menu item.
+@c_fn("tray_act")
+pub fn act(this: std.ffi.Ptr<u8>, cmd: objc.ObjcSel, sender: Obj) {
+    provide { Cocoa, objc.Runtime, std.sys.Host } {
+        let tag = Cocoa.tag(sender)
+        if tag == TAG_QUIT {
+            let app = Cocoa.shared_application(Cocoa.ns_application())
+            Cocoa.terminate(app, sender)
+        } else if tag == TAG_LINK {
+            if Cocoa.represented_object(sender) is .Some(s) {
+                if Cocoa.url_with_string(Cocoa.ns_url(), s) is .Some(url) {
+                    let _ = Cocoa.open_url(Cocoa.shared_workspace(Cocoa.ns_workspace()), url)
+                }
+            }
+        } else {
+            let _ = ctl(["do", "$tag"])
+        }
+    }
+}
+
+/// `- (void)tick:(NSTimer *)timer`: refreshes the badge; the timer's userInfo is the status item.
+@c_fn("tray_tick")
+pub fn tick(this: std.ffi.Ptr<u8>, cmd: objc.ObjcSel, timer: Obj) {
+    provide { Cocoa, std.sys.Host } {
+        update_badge(Cocoa.user_info(timer))
+    }
+}
+
+// ---- main -----------------------------------------------------------------------
+
+/// Registers RunnerOctopusController: an NSObject with menuNeedsUpdate: (NSMenuDelegate),
+/// act: (menu clicks) and tick: (timer). AppKit asks respondsToSelector:, so declaring the
+/// NSMenuDelegate protocol is not needed.
+priv fn register_controller() -> objc.ObjcClass needs { Cocoa, objc.Runtime } {
+    let name = std.ffi.cstr_static("RunnerOctopusController")
+    let types = std.ffi.cstr_static("v@:@")
+    let cls = Cocoa.allocate_class_pair(Cocoa.ns_object(), name, 0u64) ?? { return Cocoa.ns_object() }
+    let _ = Cocoa.class_add_method(cls, sel("menuNeedsUpdate:"), Cocoa.menu_needs_update_cb(), types)
+    let _ = Cocoa.class_add_method(cls, sel("act:"), Cocoa.act_cb(), types)
+    let _ = Cocoa.class_add_method(cls, sel("tick:"), Cocoa.tick_cb(), types)
+    Cocoa.register_class_pair(cls)
+    cls
+}
+
+/// The octopus: the app bundle's Resources/octopus.png, else the checkout's copy.
+priv fn load_icon() -> Option<Obj> needs { Cocoa, std.sys.Env, std.sys.Fs } {
+    let name = ns_str("octopus")
+    let ext = ns_str("png")
+    let path = Cocoa.path_for_resource(Cocoa.main_bundle(Cocoa.ns_bundle()), name, ext)
+    Cocoa.release(name)
+    Cocoa.release(ext)
+    let p = path ?? ns_str("${root_dir()}/apps/tray/build/octopus.png")
+    let image = Cocoa.image_init_with_file(Cocoa.alloc(Cocoa.ns_image()), p)?
+    Cocoa.set_size(image, objc.CgSize.new(18.0, 18.0))
+    .Some(image)
+}
+
+pub fn main() -> u8 {
+    provide { Cocoa, objc.Runtime, std.sys.Host } {
+        let app = Cocoa.shared_application(Cocoa.ns_application())
+        let _ = Cocoa.set_activation_policy(app, NS_APPLICATION_ACTIVATION_POLICY_ACCESSORY)
+
+        let controller = Cocoa.init(Cocoa.alloc(register_controller()))
+
+        let item = Cocoa.status_item_with_length(Cocoa.system_status_bar(Cocoa.ns_status_bar()), NS_VARIABLE_STATUS_ITEM_LENGTH)
+        let button = Cocoa.button(item)
+        if load_icon() is .Some(icon) { Cocoa.set_image(button, icon) } else {
+            let t = ns_str("🐙")
+            Cocoa.set_title(button, t)
+        }
+        let tip = ns_str("Runner Octopus: GitHub Actions runner in fresh macOS VMs")
+        Cocoa.set_tool_tip(button, tip)
+
+        let menu = Cocoa.new(Cocoa.ns_menu())
+        Cocoa.set_autoenables_items(menu, false)
+        Cocoa.set_delegate(menu, controller)
+        Cocoa.set_menu(item, menu)
+
+        let timer = Cocoa.scheduled_timer(Cocoa.ns_timer(), 5.0, controller, sel("tick:"), item, true)
+        Cocoa.fire(timer)
+
+        // For UI tests (in a VM): open the menu by itself, as a click on the icon would.
+        if (std.sys.Env.var("RUNNER_OCTOPUS_OPEN_MENU") ?? "") == "1" {
+            let _ = Cocoa.scheduled_timer(Cocoa.ns_timer(), 2.0, button, sel("performClick:"), item, false)
+        }
+
+        Cocoa.run(app)
+    }
+    0u8
+}

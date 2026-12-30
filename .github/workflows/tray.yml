@@ -1,0 +1,57 @@
+# Builds and UI-tests the Runner Octopus tray app (apps/tray, written in Blood) in a fresh
+# VM on this repository's own runner, and uploads the app bundle and a screenshot.
+name: tray app
+on:
+  push:
+    paths: ["apps/tray/**", "bin/ctl.sh", ".github/workflows/tray.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: [self-hosted, macOS, tart]
+    timeout-minutes: 30
+    steps:
+      - name: Must run inside a fresh VM
+        run: '[ "$(sysctl -n kern.hv_vmm_present)" = 1 ] || { echo "not a VM"; exit 1; }'
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          # The release's installer verifies the archive's SHA-256.
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Build Runner Octopus.app
+        run: apps/tray/build.sh
+      - name: UI test (menu opens and renders ctl.sh's menu)
+        run: |
+          printf 'GITHUB_REPOS="owner/repo"\nALLOWED_ACTORS=nobody\n' > config.env
+          mkdir -p logs
+          bin/ctl.sh menu | tee /tmp/menu.tsv
+          grep -q '^action	1	Start runner' /tmp/menu.tsv
+          open --env GITHUB_RUNNER_MAC_ROOT="$PWD" --env RUNNER_OCTOPUS_OPEN_MENU=1 "apps/tray/build/Runner Octopus.app"
+          sleep 8
+          pgrep -x runner-octopus
+          screencapture -x /tmp/screen.png
+          pkill -x runner-octopus
+      - name: Package
+        run: |
+          cd apps/tray/build
+          ditto -c -k --keepParent "Runner Octopus.app" runner-octopus.zip
+          shasum -a 256 runner-octopus.zip | tee runner-octopus.zip.sha256
+      - uses: actions/upload-artifact@v7
+        with:
+          name: runner-octopus
+          path: |
+            apps/tray/build/runner-octopus.zip
+            apps/tray/build/runner-octopus.zip.sha256
+          retention-days: 30
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: screenshot
+          path: /tmp/screen.png
+          if-no-files-found: ignore
+          retention-days: 7

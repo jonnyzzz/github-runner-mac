@@ -36,7 +36,7 @@ run() {
   vm_running "$DEV_VM" || die "dev VM not running: bin/dev-vm.sh start"
   tart exec "$DEV_VM" /bin/bash -lc '
     source ~/.zprofile 2>/dev/null; export PATH="$HOME/.blood/bin:$HOME/.local/bin:$PATH"
-    mkdir -p ~/src && rsync -a --delete --exclude .git --exclude logs --exclude config.env --exclude "*/.blood-out" "'"$SHARE"'/" ~/src/ && cd ~/src && eval "$1"' _ "$1"
+    mkdir -p ~/src && rsync -a --delete --exclude .git --exclude logs --exclude config.env --exclude "*/.blood-out" --exclude "apps/*/build" --exclude ".blood" "'"$SHARE"'/" ~/src/ && cd ~/src && eval "$1"' _ "$1"
 }
 
 case "${1:-}" in

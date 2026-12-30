@@ -1,0 +1,50 @@
+#!/bin/bash
+# Builds "Runner Octopus.app" into apps/tray/build/. Runs inside a VM (bin/dev-vm.sh, or
+# the tray workflow on this repo's own runner), never on the host: it needs Blood
+# (https://blood-lang.org) and the Xcode Command Line Tools.
+set -euo pipefail
+cd "$(dirname "$0")"
+export PATH="$HOME/.blood/bin:$PATH"
+
+OUT=build
+APP="$OUT/Runner Octopus.app"
+rm -rf "$OUT" && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+
+blood pkg lock >/dev/null
+blood check main.blood
+blood build tray.main -o "$APP/Contents/MacOS/runner-octopus"
+
+# Menu bar icon: 18 pt, drawn at 2x.
+sips -s format png -z 36 36 icon/octopus.svg --out "$APP/Contents/Resources/octopus.png" >/dev/null
+# App icon for Finder.
+iconset="$OUT/AppIcon.iconset"; mkdir -p "$iconset"
+for s in 16 32 128 256 512; do
+  sips -s format png -z $s $s icon/octopus.svg --out "$iconset/icon_${s}x${s}.png" >/dev/null
+  sips -s format png -z $((s * 2)) $((s * 2)) icon/octopus.svg --out "$iconset/icon_${s}x${s}@2x.png" >/dev/null
+done
+iconutil -c icns "$iconset" -o "$APP/Contents/Resources/AppIcon.icns"
+rm -rf "$iconset"
+
+version="$(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood)"
+cat >"$APP/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Runner Octopus</string>
+  <key>CFBundleDisplayName</key><string>Runner Octopus</string>
+  <key>CFBundleIdentifier</key><string>dev.github-runner-mac.tray</string>
+  <key>CFBundleExecutable</key><string>runner-octopus</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleVersion</key><string>$version</string>
+  <key>LSMinimumSystemVersion</key><string>15.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+EOF
+codesign --force --deep --sign - "$APP"
+codesign --verify --strict "$APP"
+echo "Built $APP"
