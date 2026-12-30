@@ -11,7 +11,7 @@ guard args.count >= 2, let pid = Int32(args[1]) else {
     FileHandle.standardError.write("usage: window-bounds.swift PID [PADDING]\n".data(using: .utf8)!)
     exit(2)
 }
-let pad = args.count >= 3 ? Double(args[2]) ?? 12 : 12
+let pad = args.count >= 3 ? Double(args[2]) ?? 2 : 2
 let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
 var bounds = CGRect.null
 for w in windows where (w[kCGWindowOwnerPID as String] as? Int32) == pid {
