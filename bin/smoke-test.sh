@@ -29,6 +29,8 @@ tart exec "$VM_NAME" /bin/bash -lc '
   v="$("$1/config.sh" --version)"; echo "runner: $v"
   code="$(curl -sS -o /dev/null -w "%{http_code}" https://api.github.com)"; echo "internet: $code"
   [[ "$code" == 200 ]] || exit 1
+  free_gb=$(df -g / | tail -1 | awk "{print \$4}"); echo "disk: ${free_gb} GB free"
+  [ "$free_gb" -ge 30 ] || { echo "disk: less than 30 GB free (grow it: VM_DISK_GB + bin/prepare-golden.sh)"; exit 1; }
   if nc -z -G 3 127.0.0.1 22 2>/dev/null; then echo "ssh: LISTENING (expected off)"; exit 1; else echo "ssh: off"; fi
   test ! -e ~/.runner-guard/job.json || { echo "leftover job data in golden"; exit 1; }
 ' _ "$GUEST_RUNNER_DIR" || die "guest checks failed"

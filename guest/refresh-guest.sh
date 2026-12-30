@@ -34,7 +34,17 @@ sudo -n launchctl disable system/com.apple.screensharing || true
 sudo -n launchctl bootout system/com.apple.screensharing 2>/dev/null || true
 echo "[guest] ssh and screen sharing disabled"
 
-# 3. Leave no runner registration, work dir or history behind in the golden image.
+# 3. Let the APFS container use the whole virtual disk (after `tart set --disk-size`,
+#    the extra space is unallocated). No-op when it already does.
+store="$(diskutil info / | awk -F': *' '/APFS Physical Store/ {print $2}')"
+if [[ -n "$store" ]]; then
+  yes | sudo -n diskutil repairDisk "${store%s[0-9]*}" >/dev/null 2>&1 || true
+  # Exits non-zero even when it grew the container; the free space below is what counts.
+  sudo -n diskutil apfs resizeContainer "$store" 0 >/dev/null 2>&1 || true
+fi
+echo "[guest] disk: $(df -h / | awk 'NR==2 {print $4 " free of " $2}')"
+
+# 4. Leave no runner registration, work dir or history behind in the golden image.
 rm -rf "$RUNNER_DIR/_work" "$RUNNER_DIR/.runner" "$RUNNER_DIR/.credentials" "$RUNNER_DIR/.credentials_rsaparams" \
        "$RUNNER_DIR/_diag" ~/.runner-guard
 "$RUNNER_DIR/config.sh" --version >/dev/null

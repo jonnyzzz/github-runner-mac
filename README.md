@@ -48,9 +48,8 @@ A job must ask for the `tart` label (`REQUIRED_LABEL`), and all its labels must 
 `runner: [self-hosted, macOS, ARM64, tart]` with `runs-on: ${{ matrix.runner }}`.
 
 The VM is `ghcr.io/cirruslabs/macos-golden-gate-base` (macOS 27, Apple Silicon, 4 CPUs,
-16 GB): Homebrew, git, gh, jq, Python and the Xcode **Command Line Tools**, but **no
-Xcode.app**. GitHub's hosted `macos-*` images come with Xcode and older tool versions, so
-a few tests that depend on those can behave differently (see *Known differences*).
+16 GB, a 120 GB disk with about 70 GB free): Homebrew, git, gh, jq, Python and the Xcode
+**Command Line Tools**, but **no Xcode.app** (see *Known differences*).
 
 ## Setup
 
@@ -173,6 +172,10 @@ dispatcher counts.
 - No Xcode.app, only the Command Line Tools. Add Xcode with a `macos-runner:<os>` or
   `macos-<os>-xcode:N` base image (much larger), or install it in `guest/refresh-guest.sh`.
 - Newer Homebrew tools than GitHub's images, for example Python 3.15 and OpenSSL 4.
+- The base image has only ~7 GB free. `VM_DISK_GB` (default 120) grows the golden disk.
+  `guest/refresh-guest.sh` grows the APFS container to fill it, and `bin/smoke-test.sh`
+  fails below 30 GB free. A full disk shows up as odd test failures: servers that "did not
+  start", or empty downloads.
 - The user is `admin`, with `/Users/runner` as a symlink to `/Users/admin`.
 
 ## Repository layout
