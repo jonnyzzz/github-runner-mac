@@ -1,115 +1,194 @@
 # github-runner-mac
 
-Ephemeral, VM-isolated GitHub Actions runners on an Apple Silicon Mac.
+Ephemeral, VM-isolated GitHub Actions runners on an Apple Silicon Mac, with a
+blood-octopus menu bar app to watch and control them.
 
-**Every job runs in a brand-new macOS VM cloned from a golden snapshot, and the VM is
-deleted when the job ends.** No job code ever runs on the host. The host only runs
-the orchestration in `bin/` (bash, `tart`, `gh`).
+- **Every job runs in a brand-new macOS VM** cloned from a golden snapshot. The VM is
+  deleted when the job ends. No job code ever runs on the host.
+- **Only your own runs, or external PRs you approved,** can reach the Mac.
+- **Several repositories** share up to two VMs at a time, Apple's limit per Mac.
+- **Runner Octopus** 🐙, a menu bar app written in [Blood](https://blood-lang.org), shows
+  what the runner is doing and the recent builds, and turns the runner and its
+  start-at-login on and off.
 
 ```
-        GitHub (repos in GITHUB_REPOS)                       this Mac (host)
+        GitHub (GITHUB_REPOS)                                 this Mac (host)
   ┌──────────────────────────────────┐  poll queued jobs  ┌────────────────────────────────────────┐
   │ job: runs-on [self-hosted,       │◄───────────────────┤ bin/dispatcher.sh   (launchd agent)    │
-  │      macOS, tart]                │  generate-jitconfig│   for each matching queued job,        │
-  │ triggered by ALLOWED_ACTORS, or  │◄───────────────────┤   if a slot is free (max 2):           │
+  │      macOS, tart]                │  generate-jitconfig│   for each allowed queued job,         │
+  │ triggered by ALLOWED_ACTORS, or  │◄───────────────────┤   if a slot is free (max 2 VMs):       │
   │ an approved fork PR              │                    │   └ bin/run-once.sh SLOT REPO          │
   └──────────────▲───────────────────┘                    │       1. JIT config (single-use runner)│
-                 │ exactly one job                        │       2. tart clone golden → tart-N-…  │
+                 │ exactly one job                        │       2. tart clone golden → ghr-job-… │
   ┌──────────────┴───────────────────────────┐            │       3. tart run --no-graphics        │
-  │ VM tart-1-20261230-…  (macOS 27 guest)   │◄───────────┤       4. tart exec: run.sh --jitconfig │
-  │   job-started hook: re-checks the actor  │            │       5. tart stop + tart delete       │
+  │ VM ghr-job-1-…  (macOS 27 guest)         │◄───────────┤       4. install + verify guard hook   │
+  │   job-started hook: re-checks the run,   │            │       5. tart exec: runner, one job    │
+  │   kills + powers off the VM if refused   │            │       6. record build, delete VM       │
   │   job steps run HERE only                │            │ golden VM "gh-runner-golden": never    │
   └──────────────────────────────────────────┘            │ runs jobs, only cloned (APFS CoW)      │
+                                                          │ Runner Octopus.app: menu bar, ctl.sh   │
                                                           └────────────────────────────────────────┘
 ```
 
-## Design (research notes)
+## Use it from a workflow
 
-| Concern | Choice | Why |
-|---|---|---|
-| Hypervisor | [Tart](https://github.com/openai/tart) v2.43 (`brew install openai/tools/tart`) | Native Virtualization.framework, OCI images, APFS copy-on-write `tart clone`, `tart exec` via a guest agent (no SSH keys/passwords on the host side). Formerly cirruslabs/tart, now under OpenAI. License FSL-1.1-ALv2: internal CI use is permitted, but you may not offer it as a competing commercial product. |
-| Image | `ghcr.io/cirruslabs/macos-golden-gate-base:latest` (macOS 27, same as the host) | From Cirrus Labs' [packer templates](https://github.com/cirruslabs/macos-image-templates): auto-login `admin`, Homebrew, `gh`, the Actions runner in `~/actions-runner`, `tart-guest-agent`, and a `/Users/runner` symlink. Alternatives: `macos-tahoe-base`, `macos-runner:<os>` (several Xcodes, much larger), `macos-<os>-xcode:N`. |
-| "Fresh from snapshot" | `tart clone golden → per-job VM`, deleted afterwards | The clone is an APFS clonefile: it takes seconds and uses almost no extra disk. Nothing a job writes survives it. |
-| Runner registration | [JIT config](https://docs.github.com/en/rest/actions/self-hosted-runners) (`POST /repos/{repo}/actions/runners/generate-jitconfig`) | A single-use runner. No long-lived registration token goes into the VM. The config reaches the guest over stdin, so it never shows up in the host's `ps`. |
-| Several repos, 2 VMs | Demand-driven dispatcher | A personal account can't own runners and a JIT runner serves one repo, so a pre-warmed pool can't cover several repos. The dispatcher polls the repos (every `POLL_INTERVAL` s) and starts a VM only for a queued job it is allowed to serve. A VM that gets no job within `IDLE_TIMEOUT` is destroyed. |
-| Parallelism | `RUNNER_COUNT` = 1 or 2 | The macOS EULA and Virtualization.framework both cap a host at **2** concurrent macOS VMs. |
-| Host exposure | No `--dir` shares, no clipboard, audio or USB; optional `NET_MODE=softnet` | With `softnet` the VM gets internet only and can't reach the host or the LAN. |
-| Supervision | One launchd LaunchAgent, `KeepAlive` | VMs need the user's GUI session. On start, the dispatcher deletes leftover job VMs. |
+```yaml
+jobs:
+  build:
+    runs-on: [self-hosted, macOS, ARM64, tart]
+    steps:
+      - uses: actions/checkout@v7        # v7 also supports SHA-256 repositories
+        with:
+          persist-credentials: false
+      - run: sw_vers
+```
 
-Similar projects: [Tartelet](https://github.com/framna-dk/tartelet) (GUI app),
-[Graftery](https://github.com/diranged/graftery), [sand](https://github.com/khoi/sand),
-[Orchard](https://github.com/openai/orchard) (fleets). This repo is deliberately a few
-shell scripts with no extra daemon to trust.
+A job must ask for the `tart` label (`REQUIRED_LABEL`), and all its labels must be in
+`RUNNER_LABELS`. In a matrix, put the label list in the matrix value, for example
+`runner: [self-hosted, macOS, ARM64, tart]` with `runs-on: ${{ matrix.runner }}`.
 
-## Who can use the runner
-
-Only runs triggered by `ALLOWED_ACTORS` run here. External PRs run only after a maintainer approves them. Three layers enforce this:
-
-1. **GitHub gate:** `bin/protect-repos.sh` sets each repo's fork-PR policy to *Require approval
-   for all external contributors*. An unapproved run stays in `action_required` and is never
-   queued, so no runner can pick it up.
-2. **Dispatcher:** it boots a VM only for queued runs whose `triggering_actor` is in
-   `ALLOWED_ACTORS`, or for fork `pull_request` runs (which, given layer 1, a maintainer approved).
-   It ignores `pull_request_target`, `issue_comment` and similar runs triggered by others.
-3. **In-VM guard:** a JIT runner can be handed *any* queued job of its repo that matches its
-   labels. `guest/job-started-hook.sh` runs as the runner's `ACTIONS_RUNNER_HOOK_JOB_STARTED`
-   hook before the first step, and fails any job that layer 2 would not have allowed.
-
-Run `bin/protect-repos.sh --check` to show the policy. Approve PRs in the PR's *Checks* tab
-or the run page (“Approve and run”).
+The VM is `ghcr.io/cirruslabs/macos-golden-gate-base` (macOS 27, Apple Silicon, 4 CPUs,
+16 GB): Homebrew, git, gh, jq, Python and the Xcode **Command Line Tools**, but **no
+Xcode.app**. GitHub's hosted `macos-*` images come with Xcode and older tool versions, so
+a few tests that depend on those can behave differently (see *Known differences*).
 
 ## Setup
 
 ```bash
 cp config.env.example config.env     # GITHUB_REPOS, ALLOWED_ACTORS, RUNNER_COUNT …
-bin/setup-host.sh                    # installs tart, pulls the image (~30 GB), builds the golden VM
-bin/smoke-test.sh                    # clone → boot → run commands in the guest → delete (no GitHub)
-bin/protect-repos.sh                 # require approval for external fork PRs
-bin/install-service.sh               # run the dispatcher under launchd
-bin/install-service.sh -u            # uninstall
+bin/setup-host.sh                    # installs tart, pulls the image (~40 GB), builds the golden VM
+bin/smoke-test.sh                    # clone → boot → checks inside the guest → delete (no GitHub)
+bin/test-guard.sh                    # the in-VM guard allows/denies correctly, denial powers off
+bin/protect-repos.sh                 # require approval for every external contributor's PR
+bin/install-service.sh               # run the dispatcher under launchd (-u to uninstall)
 ```
 
-`config.env` is git-ignored, and no secrets live in this repo. The token comes from
-`gh auth token` at runtime, or from `GITHUB_TOKEN` in `config.env`. It needs admin on each repo:
-classic `repo` scope, or fine-grained "Administration: write" plus "Actions: read".
+`config.env` is git-ignored, and no secrets live in this repository. The GitHub token
+comes from `gh auth token` at runtime, or from `GITHUB_TOKEN` in `config.env`. It needs
+admin rights on each repository: classic `repo` scope, or fine-grained "Administration:
+write" plus "Actions: read".
 
-Use it from a workflow:
+To serve another repository, add it to `GITHUB_REPOS`, run `bin/protect-repos.sh`, restart
+the service, and switch its macOS jobs to the labels above.
 
-```yaml
-jobs:
-  build:
-    runs-on: [self-hosted, macOS, tart]
-    steps:
-      - uses: actions/checkout@v4
-      - run: sw_vers
-```
+## Who can use the runner
 
-Every `runs-on` label of the job must be among `RUNNER_LABELS`. Jobs that use
-`macos-latest` keep running on GitHub-hosted runners.
+Only runs triggered by `ALLOWED_ACTORS` run here. External PRs run only after you
+approve them. Four layers enforce this:
 
-## Updating the golden image
+1. **GitHub's approval gate.** `bin/protect-repos.sh` sets each repository's fork-PR
+   policy to *Require approval for all external contributors*. Until approved, a run sits
+   in `action_required` and is never queued.
+2. **The dispatcher** starts a VM only for a queued job that asks for `tart`, of a run that
+   - was triggered (`triggering_actor`) by someone in `ALLOWED_ACTORS`, or
+   - is a fork `pull_request` in a repository where the dispatcher has **verified** that
+     "queued" means "approved by you". The policy is `all_external_contributors`, and
+     everyone with write access is in `ALLOWED_ACTORS`. This is re-checked every 10
+     minutes. Otherwise, fork PRs are not served.
+
+   It never serves events that run privileged code on behalf of others
+   (`pull_request_target`, `workflow_run`, `issue_comment`, …).
+3. **The guard in the VM.** A single-use runner can be handed *any* queued job of its
+   repository, so `guest/job-started-hook.sh` runs as the runner's job-started hook before
+   the first step and re-checks the run. Before starting the runner, `run-once.sh` verifies
+   the hook's SHA-256 inside the VM and refuses to start on a mismatch. A refused job is
+   *killed*: the runner processes die and the VM powers off, because a failing hook alone
+   would still let `if: always()` steps run.
+4. **The VM is disposable.** Even an allowed job can't change the golden image or the host.
+
+Approve an external PR in its *Checks* tab or on the run page ("Approve and run").
+
+## Security model
+
+| Concern | What is done |
+|---|---|
+| Job code on the host | Never. Jobs run in Tart VMs. The host runs only `bin/`, `tart`, `gh` and the tray app. Even the tray app is built and UI-tested in VMs. |
+| Leftovers between jobs | Each job gets a fresh APFS clone of the golden VM, deleted afterwards. The VM namespace (`ghr-job-*`) is swept on start. |
+| Runner credentials | Single-use JIT config. It reaches the guest over stdin and goes into `ACTIONS_RUNNER_INPUT_JITCONFIG` (not argv). Leftover registrations are deleted, including offline ones after a crash. |
+| Host token | Used only by `gh` child processes. Never exported to the VM. `GH_DEBUG` is unset, so HTTP bodies are never logged. `logs/` is `chmod 700`. |
+| VM ↔ VM / host | No shared folders, clipboard, audio or USB. SSH and Screen Sharing are disabled in the golden image, so one VM can't log into another with the image's `admin/admin`. `NET_MODE=softnet` also blocks the host and LAN (see below). |
+| Runaway jobs | `IDLE_TIMEOUT` with no job, `JOB_TIMEOUT` overall, bounded `tart exec`/`stop`, and verified deletion. |
+| Golden image updates | `bin/prepare-golden.sh` refreshes a *staging* clone (runner tarball checked against GitHub's SHA-256), validates it, and only then replaces the golden VM. |
+
+The design was audited by Codex (OpenAI). Its findings were fixed in `32e218e` and
+`ffdd4b8`, among them a hook that had been installed empty. `bin/test-guard.sh` now
+covers the guard.
+
+**Softnet (recommended for untrusted code).** With the default `NET_MODE=nat`, a VM can
+reach services listening on the host's `192.168.64.1`. `NET_MODE=softnet` restricts VMs
+to the internet. It needs a one-time privileged setup of Tart's `softnet` helper (see
+`brew info openai/tools/softnet` and https://tart.run/faq/).
+
+## Runner Octopus (menu bar app)
+
+<img src="apps/tray/icon/octopus.svg" width="48" align="left" alt="blood octopus">
+
+A blood-red octopus in the menu bar. Next to it, the number of busy VMs, or `off`. Its
+menu shows the runner's state and each running job. It also lists the last builds,
+which open the run on GitHub when you click them. From the menu you can **start and
+stop the runner** and turn **Start at login** on and off (on by default).
+
+The app is written in Blood and calls AppKit through the Objective-C runtime
+(`apps/tray/main.blood`). It holds no logic. Each time the menu opens, it renders what
+`bin/ctl.sh menu` prints, and each click runs `bin/ctl.sh do TAG`. You can use `ctl.sh`
+directly:
 
 ```bash
-bin/prepare-golden.sh            # boot the golden VM once, update the Actions runner inside it
-bin/prepare-golden.sh --rebuild  # re-pull BASE_IMAGE (e.g. monthly) and rebuild the golden VM
+bin/ctl.sh status        # service and busy slots
+bin/ctl.sh history 20    # recent builds (logs/history.jsonl)
+bin/ctl.sh service on|off
+bin/ctl.sh login on|off|status
 ```
 
-To bake in more tools (Xcode, SDKs), add them to `guest/refresh-guest.sh`. It runs inside the
-golden VM, so the image stays reproducible. Stop the service while the golden VM is being
-changed (`bin/install-service.sh -u`).
+**Build and install.** The app is built only in a VM: the *tray app* workflow builds it
+on this repository's own runner, opens its menu in the VM as a UI test, and uploads the
+app, its SHA-256 and a screenshot. To install the newest build:
 
-## Security notes
+```bash
+gh run download -R jonnyzzz/github-runner-mac -n runner-octopus -D /tmp/ro
+(cd /tmp/ro && shasum -a 256 -c runner-octopus.zip.sha256)
+ditto -x -k /tmp/ro/runner-octopus.zip /tmp/ro
+bin/ctl.sh install-tray "/tmp/ro/Runner Octopus.app"   # → ~/Applications, starts at login
+```
 
-- The repos are public. A trusted run can still execute third-party actions and dependencies.
-  They run in a throwaway VM, but they share your network and see whatever secrets the
-  workflow passes them.
-- The guest credentials are the image defaults, `admin`/`admin`. With `NET_MODE=nat` the VM sits
-  on a host-only NAT subnet (192.168.64.0/24) and can reach the host's listening services.
-  Use `softnet` to block that; it needs a one-time privileged setup (`brew info openai/tools/softnet`,
-  https://tart.run/faq/).
-- Optionally shorten the DHCP lease when creating many VMs:
-  `sudo defaults write /Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist bootpd -dict DHCPLeaseTimeSecs -int 600`
+For local development, `bin/dev-vm.sh start` boots a persistent dev VM with Blood
+installed and the repository shared read-only. `bin/dev-vm.sh run 'apps/tray/build.sh'`
+builds the app there.
 
-## Logs
+## Operations
 
-`logs/dispatcher.log` (service), `logs/<vm>.tart.log` (hypervisor), `logs/<vm>.runner.log` (runner output from the guest).
+| Task | Command |
+|---|---|
+| Service status / logs | `bin/ctl.sh status`, `logs/dispatcher.log`, `logs/<vm>.runner.log` |
+| Restart after a config change | `launchctl kickstart -k gui/$UID/dev.github-runner-mac.dispatcher` |
+| Update the golden image (new runner) | `bin/prepare-golden.sh` (`--rebuild` re-pulls the base image) |
+| Check the VM lifecycle | `bin/smoke-test.sh`, `bin/test-guard.sh` |
+| Check the repositories' approval policy | `bin/protect-repos.sh --check` |
+
+At most 2 macOS VMs can run on one Mac, and that includes a running dev VM, which the
+dispatcher counts.
+
+## Known differences from GitHub-hosted macOS runners
+
+- No Xcode.app, only the Command Line Tools. Add Xcode with a `macos-runner:<os>` or
+  `macos-<os>-xcode:N` base image (much larger), or install it in `guest/refresh-guest.sh`.
+- Newer Homebrew tools than GitHub's images, for example Python 3.15 and OpenSSL 4.
+- The user is `admin`, with `/Users/runner` as a symlink to `/Users/admin`.
+
+## Repository layout
+
+| Path | What |
+|---|---|
+| `bin/dispatcher.sh` | Service: polls repositories, starts job VMs |
+| `bin/run-once.sh` | One job: JIT config, clone, boot, guard, runner, history, cleanup |
+| `bin/prepare-golden.sh`, `guest/refresh-guest.sh` | Build or refresh the golden VM (the guest part runs inside it) |
+| `guest/job-started-hook.sh` | The guard inside each job VM |
+| `bin/ctl.sh` | Status, history, service and login control, the tray app's menu |
+| `bin/protect-repos.sh` | Require approval for external contributors' PRs |
+| `bin/smoke-test.sh`, `bin/test-guard.sh` | VM lifecycle and guard tests (no GitHub) |
+| `bin/dev-vm.sh` | Persistent dev VM, used to build the tray app |
+| `apps/tray/` | Runner Octopus (Blood) and its icon |
+| `.github/workflows/` | Self-test of the runner; build and UI test of the tray app |
+
+Built with [Tart](https://github.com/openai/tart) (FSL-1.1-ALv2: internal use is fine) and
+[Cirrus Labs' macOS images](https://github.com/cirruslabs/macos-image-templates).
