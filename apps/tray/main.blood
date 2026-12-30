@@ -424,6 +424,13 @@ pub fn main() -> u8 {
     if args.contains("--settings") {
         return provide { std.sys.Host, ui.WindowHost } { settings_main() }
     }
+    if args.contains("--slot") && args.len() >= 4 {
+        let n = std.num.parse_u64(args.get_cloned(1) ?? "0") ?? 0u64
+        let repo = args.get_cloned(2) ?? ""
+        let fork_ok = (args.get_cloned(3) ?? "false") == "true"
+        if n < 1 || n > 2 || !repo.contains("/") { return 2u8 }
+        return provide { tls.awslc.Sys, tls.awslc.Live, http.Client.Host } { slot_main(n, repo, fork_ok) }
+    }
     if args.contains("--serve") {
         let parent = std.num.parse_u32(args.get_cloned(1) ?? "0") ?? 0u32
         return provide { tls.awslc.Sys, tls.awslc.Live, http.Client.Host } { serve_main(parent) }

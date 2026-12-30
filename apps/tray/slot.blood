@@ -1,0 +1,430 @@
+/// One job slot: `runner-octopus --slot N OWNER/REPO FORK_OK`, started by the dispatcher.
+///
+///   1. ask GitHub for a just-in-time (single-use) runner config for the repository
+///   2. clone a fresh VM from the golden VM (APFS copy-on-write)
+///   3. boot it headless, install and verify the guard hook inside it
+///   4. start the Actions runner INSIDE the VM; it takes exactly one job and exits
+///   5. record the build, delete the VM, drop the runner registration
+///
+/// Job code never runs on this Mac: the runner exists only in the VM image, and this
+/// process only talks to GitHub and to `tart`.
+///
+/// Files in logs/: slot-N.state ("repo TAB vm TAB since TAB runner-name", while the slot
+/// lives), <vm>.runner.log (the runner's output), <vm>.tart.log, history.jsonl (one line
+/// per build). The dispatcher asks a slot to end its job now with logs/slot-N.stop.
+namespace tray
+
+priv const GUEST_RUNNER_DIR: str = "/Users/admin/actions-runner"
+priv const GUEST_HOOK: str = "/Users/admin/.runner-guard/job-started.sh"
+priv const BOOT_TIMEOUT_SECS: i64 = 300
+/// No job within this long: the VM goes. A job may run this long in all.
+priv const IDLE_TIMEOUT_SECS: i64 = 600
+priv const JOB_TIMEOUT_SECS: i64 = 14400
+/// Softnet's extra blocks besides the private ranges: Tailscale (CGNAT) and link-local.
+priv const SOFTNET_BLOCK: str = "100.64.0.0/10,169.254.0.0/16"
+
+/// Runs a command with a time limit; its stdout when it exits 0.
+pub fn run_for(argv: Vec<str>, secs: u64) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(argv.get_cloned(0) ?? "false")
+    let rest: Vec<str> = []
+    for i in 1..argv.len() { rest.push(argv[i].clone()) }
+    cmd.args = rest
+    cmd.timeout_ns = secs * 1_000_000_000u64
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return .None
+        std.sys.Nonzero { .. } => return .None
+    }
+    .Some(out.stdout)
+}
+
+/// "YYYYMMDD-HHMMSS" in local time.
+pub fn compact_stamp(secs: i64) -> str needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: secs * 1_000_000_000 }
+    let dt = std.time.local(t) catch { std.sys.IoError { .. } => std.time.at_offset(t, 0) }
+    std.time.format_civil(dt, "%Y%m%d-%H%M%S")
+}
+
+// ---- GitHub ---------------------------------------------------------------------------
+
+@derive(std.Json) priv struct JitRequest { name: str, runner_group_id: u64, labels: Vec<str>, work_folder: str }
+@derive(std.Json) pub struct JitRunner { pub id: u64 }
+@derive(std.Json) pub struct Jit { pub runner: JitRunner, pub encoded_jit_config: str }
+
+pub fn request_jit(gh: Gh, repo: str, name: str) -> Jit needs { http.Client } fails { GhError } {
+    let labels: Vec<str> = []
+    for l in RUNNER_LABELS { labels.push(l.clone()) }
+    let body = std.json.encode(JitRequest { name: name.clone(), runner_group_id: 1, labels, work_folder: "_work" })
+    decode_or(gh_post(gh, "/repos/$repo/actions/runners/generate-jitconfig", body)?, "runner config")?
+}
+
+// ---- the guest ------------------------------------------------------------------------
+
+/// What the guard hook wrote in the VM (untrusted: only a numeric run id is used for a
+/// URL, and texts are cleaned and cut short).
+@derive(std.Json) pub struct GuardJob {
+    pub run_id: str = ""
+    pub workflow: str = ""
+    pub job: str = ""
+    pub event: str = ""
+    pub actor: str = ""
+    pub ref: str = ""
+    pub allowed: bool = true
+}
+
+/// Control characters become spaces; at most 120 characters.
+pub fn clean(s: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if n >= 120 { break }
+        if c < ' ' || c == '\u{7f}' { out.push(" ") } else { out.push_char(c) }
+        n += 1
+    }
+    out
+}
+
+pub fn numeric_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 20 { return false }
+    for c in s.chars() { if c < '0' || c > '9' { return false } }
+    true
+}
+
+/// The runner's verdict ("Succeeded", "Failed", "Canceled", ...) from its log, or "".
+pub fn runner_result(log: str) -> str {
+    let marker = "completed with result: "
+    let found = ""
+    for line in log.lines() {
+        let p = line.split_once(marker) catch { std.NotFound { .. } => continue }
+        let word = ""
+        for c in p.after.chars() {
+            if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') { word.push_char(c) } else { break }
+        }
+        found = word
+    }
+    found
+}
+
+/// When the runner took its job ("2026-12-30 23:05:19Z"), or "".
+pub fn job_started_at(log: str) -> str {
+    for line in log.lines() {
+        let p = line.split_once(": Running job") catch { std.NotFound { .. } => continue }
+        return p.before.clone()
+    }
+    ""
+}
+
+/// The build's result: the guard's denial, the runner's own verdict, or what happened.
+pub fn build_result(g: GuardJob, log: str, booted: bool) -> str {
+    if !g.allowed { return "Denied" }
+    let r = runner_result(log)
+    if !r.is_empty() { return r }
+    if log.contains("Running job") { return "Interrupted" }
+    if !booted { return "VMFailed" }
+    "NoJob"
+}
+
+@derive(std.Json) pub struct HistoryLine {
+    pub started: i64
+    pub finished: i64
+    pub repo: str
+    pub vm: str
+    pub result: str
+    pub rc: i64
+    pub job_started: str
+    pub run_id: str
+    pub url: str
+    pub workflow: str
+    pub job: str
+    pub event: str
+    pub actor: str
+    pub ref: str
+}
+
+pub fn history_line(repo: str, vm: str, started: i64, finished: i64, rc: i64, g: GuardJob, log: str, booted: bool) -> HistoryLine {
+    let id = if numeric_id(g.run_id) { g.run_id.clone() } else { "" }
+    HistoryLine {
+        started, finished, repo: repo.clone(), vm: vm.clone(), result: build_result(g, log, booted), rc,
+        job_started: job_started_at(log), run_id: id.clone(),
+        url: if id.is_empty() { "" } else { "https://github.com/$repo/actions/runs/$id" },
+        workflow: clean(g.workflow), job: clean(g.job), event: clean(g.event), actor: clean(g.actor), ref: clean(g.ref),
+    }
+}
+
+pub fn append_line(path: str, line: str) needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Append) catch { std.sys.IoError { .. } => return }
+    let _ = std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n")) catch { std.sys.IoError { .. } => () }
+    let _ = std.sys.Fs.close(fd) catch { std.sys.IoError { .. } => () }
+}
+
+priv fn tart_run_args(vm: str, network: str) -> Vec<str> needs { std.sys.Fs } {
+    let a: Vec<str> = [tart_path(), "run", "--no-graphics", "--no-audio", "--no-clipboard", "--no-usb-accessories"]
+    if network == "softnet" {
+        a.push("--net-softnet")
+        a.push("--net-softnet-block=$SOFTNET_BLOCK")
+    }
+    a.push(vm.clone())
+    a
+}
+
+/// Starts the VM headless. Virtualization.framework sometimes fails a start right after a
+/// clone, so a start that dies within seconds is retried.
+priv fn boot_vm(tag: str, vm: str, network: str, log: str) -> Option<std.sys.IoChild> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    for attempt in 1..4 {
+        let argv = tart_run_args(vm, network)
+        let cmd = std.sys.command(argv[0].clone())
+        let rest: Vec<str> = []
+        for i in 1..argv.len() { rest.push(argv[i].clone()) }
+        cmd.args = rest
+        let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: log.clone(), append: true }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: false }
+        let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => return .None }
+        std.time.sleep(std.time.seconds(5))
+        let done = child.try_wait() catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+        if done.is_none() { return .Some(move child) }
+        let _ = child.wait() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+        journal(tag, "tart run $vm failed (attempt $attempt); see $log")
+        std.time.sleep(std.time.seconds((5 * attempt).to_i64()))
+    }
+    .None
+}
+
+/// Waits until tart-guest-agent answers inside the VM.
+priv fn wait_for_agent(vm: str, mut tart: std.sys.IoChild) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let deadline = now_secs() + BOOT_TIMEOUT_SECS
+    while now_secs() < deadline {
+        if run_for([tart_path(), "exec", vm.clone(), "/usr/bin/true"], 20).is_some() { return true }
+        let gone = tart.try_wait() catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+        if gone.is_some() { return false }
+        std.time.sleep(std.time.seconds(3))
+    }
+    false
+}
+
+/// Runs a command in the VM with `input` on its stdin; its stdout when it exits 0.
+priv fn guest_with_input(argv: Vec<str>, input: [u8], secs: u64) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(argv.get_cloned(0) ?? "false")
+    let rest: Vec<str> = []
+    for i in 1..argv.len() { rest.push(argv[i].clone()) }
+    cmd.args = rest
+    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false }
+    let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => return .None }
+    let _ = child.write_all(input) catch { std.sys.IoError { .. } => () }
+    child.close_stdin()
+    let done = child.wait_within(secs * 1_000_000_000u64) catch { std.sys.IoError { .. } => .None }
+    if done.is_none() { child.abort(); return .None }
+    let out = child.close() catch { std.sys.IoError { .. } => return .None }
+    if out.status != (std.sys.Exit.Code { code: 0u8 }) { return .None }
+    .Some(out.stdout)
+}
+
+/// Installs the guard hook (guest/job-started-hook.sh) and checks its SHA-256 inside the
+/// VM: an empty or altered hook would let every job through, so a mismatch fails.
+priv fn install_guard(root: str, vm: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let src = "$root/guest/job-started-hook.sh"
+    let hook = std.sys.Fs.read(src) catch { std.sys.IoError { .. } => return false }
+    if hook.is_empty() { return false }
+    let tart = tart_path()
+    let put = guest_with_input([tart.clone(), "exec", "-i", vm.clone(), "/bin/bash", "-c", "mkdir -p \"$(dirname \"$1\")\" && cat >\"$1\" && chmod 755 \"$1\"", "_", GUEST_HOOK], hook, 30)
+    if put.is_none() { return false }
+    let want = (run_for(["/usr/bin/shasum", "-a", "256", src], 30) ?? "").split(" ").get_cloned(0) ?? ""
+    let have = (run_for([tart, "exec", vm.clone(), "/bin/bash", "-c", "shasum -a 256 <\"$1\"", "_", GUEST_HOOK], 30) ?? "").split(" ").get_cloned(0) ?? ""
+    want.len() == 64 && want == have
+}
+
+/// Starts the runner in the VM. The JIT config goes over stdin into the runner's
+/// environment (ACTIONS_RUNNER_INPUT_JITCONFIG, which the runner clears on start), so it
+/// is in neither the host's nor the guest's process arguments.
+priv fn start_runner(vm: str, users: [str], fork_ok: bool, jit: str, log: str) -> Option<std.sys.IoChild> needs { std.sys.Fs, std.sys.Process } {
+    let script = "IFS= read -r ACTIONS_RUNNER_INPUT_JITCONFIG; export ACTIONS_RUNNER_INPUT_JITCONFIG; source ~/.zprofile 2>/dev/null; export LANG=en_US.UTF-8; cd \"$1\" && exec ./run.sh"
+    let cmd = std.sys.command(tart_path())
+    cmd.args = ["exec", "-i", vm.clone(), "/usr/bin/env",
+        "ACTIONS_RUNNER_HOOK_JOB_STARTED=$GUEST_HOOK",
+        "RUNNER_ALLOWED_ACTORS=${join(users, " ")}",
+        "RUNNER_ALLOW_APPROVED_FORK_PRS=${if fork_ok { "true" } else { "false" }}",
+        "/bin/bash", "-lc", script, "_", GUEST_RUNNER_DIR]
+    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .File { path: log.clone(), append: true }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: false }
+    let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => return .None }
+    let _ = child.write_all(std.bytes.of_str("$jit\n")) catch { std.sys.IoError { .. } => () }
+    child.close_stdin()
+    .Some(move child)
+}
+
+/// Stops and deletes a VM, verifying it is gone. Only names in our namespace.
+pub fn delete_vm(vm: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !vm.starts_with(JOB_VM_PREFIX) { return false }
+    let tart = tart_path()
+    for _ in 0..3 {
+        let exists = false
+        for v in tart_vms() { if v.Name == vm { exists = true } }
+        if !exists { return true }
+        let _ = run_for([tart.clone(), "stop", "--timeout", "10", vm.clone()], 30)
+        let _ = run_for([tart.clone(), "delete", vm.clone()], 60)
+    }
+    for v in tart_vms() { if v.Name == vm { return false } }
+    true
+}
+
+/// Ends a child: waits up to `secs`, then kills it.
+priv fn reap(move c: std.sys.IoChild, secs: u64) -> i64 needs { std.sys.Process } {
+    let done = c.wait_within(secs * 1_000_000_000u64) catch { std.sys.IoError { .. } => .None }
+    match done {
+        .Some(.Code { code }) => { let _ = c.wait() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }; code.to_i64() }
+        .Some(_) => { let _ = c.wait() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }; -1 }
+        .None => { c.abort(); -1 }
+    }
+}
+
+// ---- the slot -------------------------------------------------------------------------
+
+pub struct SlotJob {
+    pub n: u64
+    pub repo: str
+    pub vm: str
+    pub runner_name: str
+    pub started: i64
+    pub logs: str
+}
+
+/// Why the watch loop ended.
+priv enum Ending { RunnerDone, Stop, VmGone, Idle, TooLong }
+
+pub fn slot_main(n: u64, repo: str, fork_ok: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let root = root_dir()
+    if root.is_empty() { return 1u8 }
+    let logs = "$root/logs"
+    let tag = "slot-$n"
+    let s = load_settings()
+    let gh = gh_connect() catch { GhError { what } => { journal(tag, what); return 1u8 } }
+    let host = command_output(["/usr/sbin/scutil", "--get", "LocalHostName"])
+    let started = now_secs()
+    let suffix = "$n-${compact_stamp(started)}-${std.os.current_pid()}"
+    let job = SlotJob { n, repo: repo.clone(), vm: "$JOB_VM_PREFIX$suffix", runner_name: "$RUNNER_NAME_PREFIX-$host-$suffix", started, logs: logs.clone() }
+    let runner_log = "$logs/${job.vm}.runner.log"
+    let _ = std.sys.write_text(runner_log, "") catch { std.sys.IoError { .. } => () }
+    let _ = std.sys.write_text("$logs/slot-$n.state", "$repo\t${job.vm}\t$started\t${job.runner_name}\n") catch { std.sys.IoError { .. } => () }
+    remove_file("$logs/slot-$n.stop")
+
+    journal(tag, "[$repo] Requesting a single-use runner config as ${job.runner_name}")
+    let jit = request_jit(gh, repo, job.runner_name) catch {
+        GhError { what } => { journal(tag, "[$repo] $what"); remove_file("$logs/slot-$n.state"); return 1u8 }
+    }
+    let rc = run_vm(root, s, gh, job, fork_ok, jit, runner_log)
+    let _ = delete_runner(gh, repo, jit.runner.id) catch { GhError { .. } => () }
+    remove_file("$logs/slot-$n.state")
+    remove_file("$logs/slot-$n.stop")
+    journal(tag, "[$repo] Done (registration ${jit.runner.id} removed)")
+    if rc == 0 { 0u8 } else { 1u8 }
+}
+
+/// Clone, boot, guard, runner, watch, record, delete. Returns the runner's exit code.
+priv fn run_vm(root: str, s: Settings, gh: Gh, job: SlotJob, fork_ok: bool, jit: Jit, runner_log: str) -> i64 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let tag = "slot-${job.n}"
+    let repo = job.repo
+    let vm = job.vm
+    let tart = tart_path()
+    journal(tag, "[$repo] Cloning $GOLDEN_VM -> $vm")
+    if run_for([tart.clone(), "clone", GOLDEN_VM, vm.clone()], 600).is_none() {
+        journal(tag, "[$repo] Could not clone $GOLDEN_VM")
+        record(job, -1, GuardJob {}, false)
+        let _ = delete_vm(vm)
+        return -1
+    }
+    let _ = run_for([tart.clone(), "set", vm.clone(), "--random-mac"], 60)
+    let child = boot_vm(tag, vm, s.network, "${job.logs}/$vm.tart.log") ?? {
+        journal(tag, "[$repo] VM $vm failed to start")
+        record(job, -1, GuardJob {}, false)
+        let _ = delete_vm(vm)
+        return -1
+    }
+    let tart_child = move child
+    let ok = wait_for_agent(vm, mut tart_child) && install_guard(root, vm)
+    if !ok {
+        journal(tag, "[$repo] VM $vm did not come up, or its guard hook could not be verified")
+        record(job, -1, guard_job(vm), true)
+        let _ = delete_vm(vm)
+        let _ = reap(move tart_child, 20)
+        return -1
+    }
+    journal(tag, "[$repo] VM $vm up; starting the runner in the guest")
+    let runner = start_runner(vm, s.allowed_users, fork_ok, jit.encoded_jit_config, runner_log) ?? {
+        journal(tag, "[$repo] Could not start the runner in $vm")
+        record(job, -1, guard_job(vm), true)
+        let _ = delete_vm(vm)
+        let _ = reap(move tart_child, 20)
+        return -1
+    }
+    let ending = watch(job, mut runner, mut tart_child)
+    match ending {
+        .Stop => journal(tag, "[$repo] Told to stop now")
+        .Idle => journal(tag, "[$repo] No job within ${IDLE_TIMEOUT_SECS}s; stopping $vm")
+        .TooLong => journal(tag, "[$repo] The job ran past ${JOB_TIMEOUT_SECS}s; stopping $vm")
+        .VmGone => journal(tag, "[$repo] VM $vm stopped under the runner")
+        .RunnerDone => ()
+    }
+    // A runner still working is stopped inside the VM first: on SIGINT it cancels its job
+    // and reports that, so GitHub doesn't keep the job running for a vanished runner.
+    let log_now = read_or_empty(runner_log)
+    let running = match ending { .RunnerDone => false, .VmGone => false, _ => true }
+    if running && log_now.contains("Running job") && !log_now.contains("completed with result") {
+        journal(tag, "[$repo] Stopping the runner in $vm, so it reports its job as cancelled")
+        let _ = run_for([tart.clone(), "exec", vm.clone(), "/usr/bin/pkill", "-INT", "-f", "Runner.Listener"], 15)
+    }
+    let rc = reap(move runner, 30)
+    journal(tag, "[$repo] Runner exited with code $rc")
+    let vm_alive = match ending { .VmGone => false, _ => true }
+    record(job, rc, if vm_alive { guard_job(vm) } else { GuardJob {} }, true)
+    if delete_vm(vm) { journal(tag, "Deleted VM $vm") } else { journal(tag, "Could not delete VM $vm") }
+    let _ = reap(move tart_child, 20)
+    rc
+}
+
+/// Waits for the runner to finish, a stop request, the VM to vanish, or a timeout.
+priv fn watch(job: SlotJob, mut runner: std.sys.IoChild, mut tart_child: std.sys.IoChild) -> Ending needs { std.sys.Fs, std.sys.Clock } {
+    let runner_log = "${job.logs}/${job.vm}.runner.log"
+    let begin = now_secs()
+    loop {
+        std.time.sleep(std.time.seconds(2))
+        let done = runner.try_wait() catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+        if done.is_some() { return .RunnerDone }
+        if file_exists("${job.logs}/slot-${job.n}.stop") { return .Stop }
+        let gone = tart_child.try_wait() catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+        if gone.is_some() { return .VmGone }
+        let t = now_secs() - begin
+        if t >= JOB_TIMEOUT_SECS { return .TooLong }
+        if t >= IDLE_TIMEOUT_SECS && !read_or_empty(runner_log).contains("Running job") { return .Idle }
+    }
+    .RunnerDone
+}
+
+priv fn guard_job(vm: str) -> GuardJob needs { std.sys.Fs, std.sys.Process } {
+    let text = run_for([tart_path(), "exec", vm.clone(), "/bin/cat", "/Users/admin/.runner-guard/job.json"], 15) ?? ""
+    if text.len() > 4096 { return GuardJob {} }
+    std.json.decode<GuardJob>(text) catch { std.json.Bad { .. } => GuardJob {} }
+}
+
+priv fn record(job: SlotJob, rc: i64, g: GuardJob, booted: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let log = read_or_empty("${job.logs}/${job.vm}.runner.log")
+    let h = history_line(job.repo, job.vm, job.started, now_secs(), rc, g, log, booted)
+    append_line("${job.logs}/history.jsonl", std.json.encode(h))
+}
+
+test "build results from the guard and the runner's log" {
+    let ok = GuardJob { run_id: "123", workflow: "CI\u{7}", job: "build", allowed: true }
+    let log = "2026-12-30 23:05:17Z: Listening for Jobs\n2026-12-30 23:05:19Z: Running job: build\n2026-12-30 23:06:00Z: Job build completed with result: Succeeded\n"
+    let h = history_line("a/b", "ghr-job-1-x", 10, 20, 0, ok, log, true)
+    assert h.result == "Succeeded" && h.run_id == "123" && h.url == "https://github.com/a/b/actions/runs/123"
+    assert h.job_started == "2026-12-30 23:05:19Z" && h.workflow == "CI "
+    assert build_result(GuardJob { allowed: false }, log, true) == "Denied"
+    assert build_result(ok, "x: Running job: build\n", true) == "Interrupted"
+    assert build_result(ok, "", false) == "VMFailed"
+    assert build_result(ok, "Listening for Jobs\n", true) == "NoJob"
+    let bad = GuardJob { run_id: "1; rm -rf /" }
+    assert history_line("a/b", "v", 1, 2, 0, bad, "", true).url == ""
+}
+
+test "texts from the guest are cleaned and cut" {
+    let long = ""
+    for _ in 0..200 { long.push("é") }
+    assert clean(long).len() == 240
+    assert clean("a\tb\nc") == "a b c"
+    assert numeric_id("52858575954") && !numeric_id("") && !numeric_id("12a") && !numeric_id("123456789012345678901")
+}

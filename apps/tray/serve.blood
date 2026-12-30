@@ -1,14 +1,15 @@
 /// The dispatcher: `runner-octopus --serve`, a child process of the menu bar app.
 ///
 /// It polls the repositories for queued jobs this runner may take (github.blood) and,
-/// for each, starts a slot: bin/run-once.sh, which runs that one job in a fresh Tart VM
-/// and deletes the VM. Job code never runs on this Mac: the Actions runner exists only
+/// for each, starts a slot: `runner-octopus --slot` (slot.blood), which runs that one
+/// job in a fresh Tart VM and deletes the VM. Job code never runs on this Mac: the Actions runner exists only
 /// inside the VMs.
 ///
 /// The app talks to it through files in logs/:
 ///   serve.lock   held (flock) while a dispatcher runs: one per checkout
 ///   drain        start no new VMs; exit once the running slots are done
 ///   stop         stop now: end every slot (GitHub is told), then exit
+///   slot-N.stop  (written here) slot N: end your job now
 ///   serve.error  why the last dispatcher could not start
 ///   journal.log  what the dispatcher and its slots did
 namespace tray
@@ -23,7 +24,7 @@ priv const HOST_VM_LIMIT: u64 = 2
 pub const GOLDEN_VM: str = "gh-runner-golden"
 priv const SOFTNET_SETUP: str = "sudo chown root \"$(readlink -f \"$(command -v softnet)\")\" && sudo chmod u+s \"$(readlink -f \"$(command -v softnet)\")\""
 
-/// A slot: one run-once.sh and the job VM it owns.
+/// A slot: one `runner-octopus --slot` process and the job VM it owns.
 pub struct Slot {
     pub n: u64
     pub repo: str
@@ -141,14 +142,15 @@ pub fn setuid_mode(mode: str) -> bool {
 
 // ---- slots ----------------------------------------------------------------------------
 
-/// What a slot's run-once.sh wrote: logs/slot-N.state is "repo TAB vm TAB since TAB
-/// runner-name"; logs/slot-N.current links to the runner's log.
+/// What a slot wrote: logs/slot-N.state is "repo TAB vm TAB since TAB runner-name", and
+/// the runner's output is in logs/<vm>.runner.log.
 pub struct SlotView { pub runner: str, pub job_started: bool, pub job_done: bool }
 
 pub fn slot_view(logs: str, n: u64) -> SlotView needs { std.sys.Fs } {
     let state = read_or_empty("$logs/slot-$n.state")
     let fields = state.trim().split("\t")
-    let log = read_or_empty("$logs/slot-$n.current")
+    let vm = fields.get_cloned(1) ?? ""
+    let log = if vm.is_empty() { "" } else { read_or_empty("$logs/$vm.runner.log") }
     SlotView { runner: fields.get_cloned(3) ?? "", job_started: log.contains("Running job"), job_done: log.contains("completed with result") }
 }
 
@@ -187,7 +189,7 @@ pub fn free_slot(slots: [Slot], count: u64, foreign: u64) -> Option<u64> {
     pub started: i64 = 0
 }
 
-/// The build history line run-once.sh wrote for slot N's VM started at or after `since`.
+/// The build history line the slot wrote for slot N's VM started at or after `since`.
 pub fn history_for(text: str, n: u64, since: i64) -> Option<HistoryEntry> {
     let prefix = "$JOB_VM_PREFIX$n-"
     let lines = text.lines()
@@ -201,15 +203,11 @@ pub fn history_for(text: str, n: u64, since: i64) -> Option<HistoryEntry> {
 }
 
 fn spawn_slot(root: str, n: u64, repo: str, fork_ok: bool) -> Option<std.sys.IoChild> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let cmd = std.sys.command("/bin/bash")
-    cmd.args = ["$root/bin/run-once.sh", "$n", repo.clone(), if fork_ok { "true" } else { "false" }]
+    let exe = self_exe()
+    if exe.is_empty() { return .None }
+    let cmd = std.sys.command(exe)
+    cmd.args = ["--slot", "$n", repo.clone(), if fork_ok { "true" } else { "false" }]
     cmd.cwd = root.clone()
-    cmd.env = .Some([
-        "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-        "HOME=${std.sys.Env.var("HOME") ?? ""}",
-        "USER=${std.sys.Env.var("USER") ?? ""}",
-        "LANG=en_US.UTF-8",
-    ])
     let log = "$root/logs/journal.log"
     let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: log, append: true }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: false }
     let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => return .None }
@@ -224,8 +222,6 @@ fn end_slots(move slots: Vec<Slot>) needs { std.sys.Process } {
     })
 }
 
-/// Asks run-once.sh to stop (SIGTERM: it deletes the VM and records the build).
-fn term(pid: u32) needs { std.sys.Process } { let _ = command_output(["/bin/kill", "-TERM", "$pid"]) }
 
 // ---- GitHub side of a lost job -----------------------------------------------------------
 
@@ -301,7 +297,7 @@ fn run_loop(root: str, s: Settings, gh: Gh, parent: u32) -> u8 needs { std.sys.E
 
     // Leftovers of a crash or reboot: job VMs, slot files, offline registrations.
     for v in tart_vms() { if v.Source == "local" && v.Name.starts_with(JOB_VM_PREFIX) { destroy_vm(v.Name) } }
-    for n in 1..3 { remove_file("$logs/slot-$n.state"); remove_file("$logs/slot-$n.current"); remove_file("$logs/slot-$n.url") }
+    for n in 1..3 { for f in ["state", "current", "url", "stop"] { remove_file("$logs/slot-$n.$f") } }
     remove_file("$logs/drain")
     remove_file("$logs/stop")
 
@@ -316,10 +312,10 @@ fn run_loop(root: str, s: Settings, gh: Gh, parent: u32) -> u8 needs { std.sys.E
     loop {
         let now = now_secs()
 
-        // Stop now: end every slot; run-once.sh deletes its VM and records the build.
+        // Stop now: every slot stops its runner, records the build and deletes its VM.
         if file_exists("$logs/stop") {
             journal("dispatcher", "Stopping now: ending ${slots.len()} slot(s)")
-            for sl in slots { term(sl.child.pid()) }
+            for sl in slots { touch("$logs/slot-${sl.n}.stop") }
             while !slots.is_empty() {
                 let sl = slots.pop() ?? break
                 let _ = sl.child.wait_within(120_000_000_000u64) catch { std.sys.IoError { .. } => .None }

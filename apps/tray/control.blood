@@ -31,12 +31,18 @@ pub fn busy_slots() -> u64 needs { std.sys.Env, std.sys.Fs } {
 /// Starts `runner-octopus --serve`, detached (bash puts it in the background and exits,
 /// so it never lingers as our zombie). It is given this app's pid: when the app is gone,
 /// it finishes the running jobs and exits.
-pub fn start_serve() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let me = std.os.current_pid()
-    let comm = command_output(["/bin/ps", "-o", "comm=", "-p", "$me"])
+/// This program's path, or "".
+pub fn self_exe() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let comm = command_output(["/bin/ps", "-o", "comm=", "-p", "${std.os.current_pid()}"])
     // Started by a relative path (in tests): relative to the directory it was started in.
     let exe = if comm.starts_with("/") { comm } else { "${std.sys.Env.var("PWD") ?? ""}/$comm" }
-    if !file_exists(exe) { return }
+    if file_exists(exe) { exe } else { "" }
+}
+
+pub fn start_serve() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let me = std.os.current_pid()
+    let exe = self_exe()
+    if exe.is_empty() { return }
     let logs = logs_dir()
     let _ = std.sys.Fs.make_dir_all(logs) catch { std.sys.IoError { .. } => () }
     let _ = std.sys.write_text("$logs/serve.started", "${now_secs()}") catch { std.sys.IoError { .. } => () }
