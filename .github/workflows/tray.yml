@@ -4,6 +4,8 @@
 name: tray app
 on:
   push:
+    # Branches only: GitHub ignores `paths` for tag pushes, and release.yml builds tags.
+    branches: ["**"]
     paths: ["apps/tray/**", "bin/ctl.sh", ".github/workflows/tray.yml"]
   workflow_dispatch:
   workflow_call:
