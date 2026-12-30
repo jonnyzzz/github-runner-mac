@@ -149,7 +149,7 @@ result_mark() {
 }
 
 # Menu tags: 1 start/stop service, 3 toggle start-at-login, 4 open logs folder,
-# 9 quit (handled by the app itself).
+# 5 Settings window and 9 quit (both handled by the app itself).
 cmd_menu() {
   local status service now line kind slot state repo job since busy=0
   status="$(cmd_status)"; now="$(date +%s)"
@@ -174,6 +174,7 @@ cmd_menu() {
     else printf 'action\t1\tStop runner\t0\n'; fi
   else printf 'action\t1\tStart runner\t0\n'; fi
   printf 'action\t3\tStart at login\t%s\n' "$([[ -f "$TRAY_PLIST" ]] && echo 1 || echo 0)"
+  printf 'action\t5\tSettings…\t0\n'
   printf 'action\t4\tOpen logs folder\t0\n'
   echo sep
   printf 'title\tRecent builds\n'

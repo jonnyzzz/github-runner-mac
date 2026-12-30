@@ -1,0 +1,179 @@
+/// Runner Octopus settings: what the Settings window edits, stored as JSON in
+/// ~/Library/Application Support/Runner Octopus/settings.json.
+///
+/// While the dispatcher and the job slots are still shell scripts (bin/), saving also
+/// writes the keys they read into the checkout's config.env (see `write_config_env`).
+namespace tray
+
+/// Everything the user sets. Every VM gets the same CPU, memory and disk.
+@derive(std.Json, Eq)
+pub struct Settings {
+    /// Job VMs at a time: 1 or 2 (Apple allows 2 macOS VMs per Mac).
+    pub vm_count: u64 = 2
+    pub vm_cpu: u64 = 4
+    pub vm_memory_gb: u64 = 16
+    /// Disk of the golden VM, which every job VM is cloned from.
+    pub vm_disk_gb: u64 = 120
+    /// "softnet": VMs reach the internet only. "nat": also the host, the LAN and VPNs.
+    pub network: str = "softnet"
+    /// owner/name of each repository the runner serves.
+    pub repos: Vec<str> = []
+    /// GitHub logins whose runs may use this Mac.
+    pub allowed_users: Vec<str> = []
+}
+
+pub const VM_CPU_CHOICES: [u64; 4] = [2, 4, 6, 8]
+pub const VM_MEMORY_CHOICES: [u64; 4] = [8, 12, 16, 24]
+pub const VM_DISK_CHOICES: [u64; 3] = [80, 120, 200]
+
+priv fn home() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "" }
+
+pub fn settings_dir() -> str needs { std.sys.Env } { "${home()}/Library/Application Support/Runner Octopus" }
+
+pub fn settings_path() -> str needs { std.sys.Env } { "${settings_dir()}/settings.json" }
+
+/// The saved settings; on first use, the ones config.env had; else the defaults.
+pub fn load_settings() -> Settings needs { std.sys.Env, std.sys.Fs } {
+    let text = std.sys.Fs.read_text(settings_path()) catch {
+        std.sys.IoError { .. } => ""
+        std.Malformed { .. } => ""
+    }
+    if !text.is_empty() {
+        let s = std.json.decode<Settings>(text) catch { std.json.Bad { .. } => Settings {} }
+        return s
+    }
+    let env = std.sys.Fs.read_text("${root_dir()}/config.env") catch {
+        std.sys.IoError { .. } => ""
+        std.Malformed { .. } => ""
+    }
+    settings_from_config_env(env)
+}
+
+/// Writes settings.json, and the keys the shell scripts read into config.env.
+pub fn save_settings(s: Settings) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all(settings_dir())?
+    std.sys.write_text(settings_path(), std.json.encode(s))?
+    let root = root_dir()
+    if !root.is_empty() {
+        let path = "$root/config.env"
+        let old = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => ""
+            std.Malformed { .. } => ""
+        }
+        std.sys.write_text(path, write_config_env(old, s))?
+    }
+}
+
+/// The value of KEY=VALUE in config.env text, without quotes; "" when absent.
+pub fn config_value(text: str, key: str) -> str {
+    let found = ""
+    for line in text.lines() {
+        let l = line.trim()
+        if l.starts_with("$key=") {
+            let v = l[key.len() + 1..l.len()].clone()
+            if v.len() >= 2 && (v.starts_with("\"") && v.ends_with("\"") || v.starts_with("'") && v.ends_with("'")) {
+                v = v[1..v.len() - 1].clone()
+            }
+            found = v
+        }
+    }
+    found
+}
+
+priv fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in s.replace(",", " ").split(" ") {
+        let t = w.trim()
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+priv fn number_or(s: str, fallback: u64) -> u64 {
+    std.num.parse_u64(s.trim()) catch {
+        std.Malformed { .. } => fallback
+        std.Overflow { .. } => fallback
+    }
+}
+
+/// Settings from config.env text: the import on first start.
+pub fn settings_from_config_env(text: str) -> Settings {
+    let d = Settings {}
+    let net = config_value(text, "NET_MODE")
+    Settings {
+        vm_count: number_or(config_value(text, "RUNNER_COUNT"), d.vm_count)
+        vm_cpu: number_or(config_value(text, "VM_CPU"), d.vm_cpu)
+        vm_memory_gb: number_or(config_value(text, "VM_MEMORY_MB"), d.vm_memory_gb * 1024) / 1024
+        vm_disk_gb: number_or(config_value(text, "VM_DISK_GB"), d.vm_disk_gb)
+        network: if net == "nat" { "nat" } else { "softnet" }
+        repos: words(config_value(text, "GITHUB_REPOS"))
+        allowed_users: words(config_value(text, "ALLOWED_ACTORS"))
+    }
+}
+
+/// config.env text with the keys Settings owns set to `s`; other lines stay as they are.
+pub fn write_config_env(old: str, s: Settings) -> str {
+    let managed: Vec<(str, str)> = [
+        ("GITHUB_REPOS", "\"${std.text.join(s.repos, " ")}\""),
+        ("ALLOWED_ACTORS", "\"${std.text.join(s.allowed_users, " ")}\""),
+        ("RUNNER_COUNT", "${s.vm_count}"),
+        ("VM_CPU", "${s.vm_cpu}"),
+        ("VM_MEMORY_MB", "${s.vm_memory_gb * 1024}"),
+        ("VM_DISK_GB", "${s.vm_disk_gb}"),
+        ("NET_MODE", s.network.clone()),
+    ]
+    let done: Vec<bool> = Vec.filled(managed.len(), false)
+    let out = ""
+    for line in old.lines() {
+        let replaced = false
+        for i in 0..managed.len() {
+            if line.trim().starts_with("${managed[i].0}=") {
+                out.push("${managed[i].0}=${managed[i].1}\n")
+                done[i] = true
+                replaced = true
+            }
+        }
+        if !replaced { out.push(line); out.push("\n") }
+    }
+    let header = false
+    for i in 0..managed.len() {
+        if !done[i] {
+            if !header { out.push("# Set by Runner Octopus (Settings)\n"); header = true }
+            out.push("${managed[i].0}=${managed[i].1}\n")
+        }
+    }
+    out
+}
+
+/// Index of `value` in `choices`, or of the nearest smaller one.
+pub fn choice_index(choices: [u64], value: u64) -> u64 {
+    let best: u64 = 0
+    for i in 0..choices.len() { if choices[i] <= value { best = i } }
+    best
+}
+
+test "config.env import and export keep other lines" {
+    let env = "# comment\nGITHUB_REPOS=\"a/b c/d\"\nALLOWED_ACTORS=me\nRUNNER_COUNT=1\nVM_MEMORY_MB=8192\nNET_MODE=nat\nBASE_IMAGE=x\n"
+    let s = settings_from_config_env(env)
+    assert s.repos == ["a/b", "c/d"]
+    assert s.allowed_users == ["me"]
+    assert s.vm_count == 1 && s.vm_memory_gb == 8 && s.vm_cpu == 4 && s.network == "nat"
+    s.vm_count = 2
+    s.repos.push("e/f")
+    let out = write_config_env(env, s)
+    assert out.contains("# comment\n") && out.contains("BASE_IMAGE=x\n")
+    assert out.contains("GITHUB_REPOS=\"a/b c/d e/f\"\n") && out.contains("RUNNER_COUNT=2\n")
+    assert out.contains("VM_DISK_GB=120\n")
+    assert settings_from_config_env(out) == s
+}
+
+test "settings survive a JSON round trip" {
+    let s = Settings { repos: ["a/b"], allowed_users: ["me"], vm_count: 1 }
+    assert std.json.decode<Settings>(std.json.encode(s))? == s
+}
+
+test "choices snap down" {
+    assert choice_index(VM_MEMORY_CHOICES, 16) == 2
+    assert choice_index(VM_MEMORY_CHOICES, 10) == 0
+    assert choice_index(VM_DISK_CHOICES, 500) == 2
+}

@@ -19,6 +19,7 @@ priv const NS_UTF8_STRING_ENCODING: u64 = 4u64
 priv const NS_VARIABLE_STATUS_ITEM_LENGTH: f64 = -1.0
 priv const NS_APPLICATION_ACTIVATION_POLICY_ACCESSORY: i64 = 1
 priv const NS_CONTROL_STATE_ON: i64 = 1
+priv const TAG_SETTINGS: i64 = 5
 priv const TAG_QUIT: i64 = 9
 priv const TAG_LINK: i64 = 1000
 
@@ -230,6 +231,8 @@ pub fn act(this: std.ffi.Ptr<u8>, cmd: objc.ObjcSel, sender: Obj) {
         if tag == TAG_QUIT {
             let app = Cocoa.shared_application(Cocoa.ns_application())
             Cocoa.terminate(app, sender)
+        } else if tag == TAG_SETTINGS {
+            open_settings()
         } else if tag == TAG_LINK {
             if Cocoa.represented_object(sender) is .Some(s) {
                 if Cocoa.url_with_string(Cocoa.ns_url(), s) is .Some(url) {
@@ -266,6 +269,11 @@ priv fn register_controller() -> objc.ObjcClass needs { Cocoa, objc.Runtime } {
     cls
 }
 
+/// Opens the Settings window: another instance of this app, started with --settings.
+priv fn open_settings() needs { std.sys.Process } {
+    let _ = command_output(["/usr/bin/open", "-n", "-b", "dev.github-runner-mac.tray", "--args", "--settings"])
+}
+
 /// The app bundle's Resources/FILE.png as an 18 pt image; without it (the binary run
 /// outside its bundle), the checkout's build/octopus.png.
 priv fn load_icon(file: str) -> Option<Obj> needs { Cocoa, std.sys.Env, std.sys.Fs } {
@@ -281,6 +289,10 @@ priv fn load_icon(file: str) -> Option<Obj> needs { Cocoa, std.sys.Env, std.sys.
 }
 
 pub fn main() -> u8 {
+    let settings = provide { std.sys.Host } { std.os.args().contains("--settings") }
+    if settings {
+        return provide { std.sys.Host, ui.WindowHost } { settings_main() }
+    }
     provide { Cocoa, objc.Runtime, std.sys.Host } {
         let app = Cocoa.shared_application(Cocoa.ns_application())
         let _ = Cocoa.set_activation_policy(app, NS_APPLICATION_ACTIVATION_POLICY_ACCESSORY)

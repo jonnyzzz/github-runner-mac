@@ -1,0 +1,235 @@
+/// The Settings window: `runner-octopus --settings`, a separate process the menu starts,
+/// drawn with pkg/ui. It edits `Settings` (settings.blood) and saves them on Save.
+namespace tray
+
+pub enum SettingsMsg { Count(u64), Cpu(u64), Memory(u64), Disk(u64), Network(u64), Repo(u64), Users(str), NewRepo(str), AddRepo, Save, Cancel }
+
+pub struct SettingsState {
+    pub s: Settings
+    /// Repositories shown as checkboxes: the configured ones, then the rest of yours.
+    pub repos: Vec<str>
+    pub users: str
+    pub new_repo: str
+    pub host_cpus: u64
+    pub host_gb: u64
+    pub note: str
+}
+
+priv const NETWORK_LABELS: [str; 2] = ["Internet only (softnet)", "Host, LAN, VPN too (NAT)"]
+
+/// gh, which the menu app (started by launchd, with a bare PATH) may not find by name.
+pub fn gh_path() -> str needs { std.sys.Fs } {
+    for p in ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"] {
+        if std.sys.Fs.exists(p) ?? false { return p.clone() }
+    }
+    "gh"
+}
+
+/// Output of a command, trimmed; "" if it failed.
+pub fn command_output(argv: Vec<str>) -> str needs { std.sys.Process } {
+    // std.sys.command captures stdout and stderr (argv_command does not).
+    let cmd = std.sys.command(argv.get_cloned(0) ?? "true")
+    let rest: Vec<str> = []
+    for i in 1..argv.len() { rest.push(argv[i].clone()) }
+    cmd.args = rest
+    cmd.timeout_ns = 60_000_000_000u64
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return ""
+        std.sys.Nonzero { .. } => return ""
+    }
+    out.stdout.trim()
+}
+
+/// Your repositories on GitHub, most recently pushed first, without archived ones.
+pub fn my_repos() -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let text = command_output([gh_path(), "api", "--paginate", "/user/repos?affiliation=owner&sort=pushed&per_page=100",
+        "--jq", ".[] | select(.archived | not) | .full_name"])
+    let out: Vec<str> = []
+    for l in text.lines() { if !l.trim().is_empty() { out.push(l.trim()) } }
+    out
+}
+
+pub fn settings_state() -> SettingsState needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let s = load_settings()
+    let repos: Vec<str> = []
+    for r in s.repos { repos.push(r.clone()) }
+    let mine = my_repos()
+    for r in mine { if !repos.contains(r) { repos.push(r.clone()) } }
+    let note = if mine.is_empty() { "Could not list your GitHub repositories (is gh logged in?). Add them by name below." } else { "" }
+    let cpus = std.num.parse_u64(command_output(["/usr/sbin/sysctl", "-n", "hw.ncpu"])) ?? 0
+    let mem = std.num.parse_u64(command_output(["/usr/sbin/sysctl", "-n", "hw.memsize"])) ?? 0
+    let users = std.text.join(s.allowed_users, ", ")
+    SettingsState { s: move s, repos: move repos, users: move users, new_repo: "", host_cpus: cpus, host_gb: mem / 1073741824, note: note.clone() }
+}
+
+priv fn split_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in s.replace(",", " ").split(" ") { if !w.trim().is_empty() { out.push(w.trim()) } }
+    out
+}
+
+/// What the chosen VMs take from this Mac, and whether that leaves enough for macOS.
+pub fn usage_line(st: SettingsState) -> str {
+    let cpu = st.s.vm_count * st.s.vm_cpu
+    let mem = st.s.vm_count * st.s.vm_memory_gb
+    let line = "${st.s.vm_count} VM(s) use $cpu of ${st.host_cpus} CPU cores and $mem of ${st.host_gb} GB memory."
+    if st.host_cpus > 0 && cpu > st.host_cpus { line.push(" More cores than this Mac has.") }
+    if st.host_gb > 0 && mem + 8 > st.host_gb { line.push(" Leaves less than 8 GB for macOS.") }
+    line
+}
+
+pub fn draw_settings(st: SettingsState, mut v: ui.View<SettingsMsg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(20.0) })
+    let title = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD) })
+    let heading = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) })
+    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    let card = v.style(ui.Style { radius: 10.0, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), pad: ui.Insets.all(14.0) })
+    let cpu_labels = ["2", "4", "6", "8"]
+    let mem_labels = ["8 GB", "12 GB", "16 GB", "24 GB"]
+    let disk_labels = ["80 GB", "120 GB", "200 GB"]
+    v.col("root", ui.Box { h: .Fill, gap: 14.0, style: root }) { mut v =>
+        v.text("title", "Runner Octopus Settings", title)
+        v.col("vms", ui.Box { gap: 10.0, style: card }) { mut v =>
+            v.text("vms-h", "Virtual machines (every VM gets the same)", heading)
+            v.row("count", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                v.text_box("count-l", "VMs at a time", .Fixed(150.0), .Hug, ui.StyleId.none())
+                ui.kit.segments(mut v, "count-s", ["1", "2"], st.s.vm_count - 1, 160.0, .Dark) { i => SettingsMsg.Count(i) }
+            }
+            v.row("cpu", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                v.text_box("cpu-l", "CPU cores per VM", .Fixed(150.0), .Hug, ui.StyleId.none())
+                ui.kit.segments(mut v, "cpu-s", cpu_labels, choice_index(VM_CPU_CHOICES, st.s.vm_cpu), 320.0, .Dark) { i => SettingsMsg.Cpu(i) }
+            }
+            v.row("mem", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                v.text_box("mem-l", "Memory per VM", .Fixed(150.0), .Hug, ui.StyleId.none())
+                ui.kit.segments(mut v, "mem-s", mem_labels, choice_index(VM_MEMORY_CHOICES, st.s.vm_memory_gb), 320.0, .Dark) { i => SettingsMsg.Memory(i) }
+            }
+            v.row("disk", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                v.text_box("disk-l", "Disk per VM", .Fixed(150.0), .Hug, ui.StyleId.none())
+                ui.kit.segments(mut v, "disk-s", disk_labels, choice_index(VM_DISK_CHOICES, st.s.vm_disk_gb), 240.0, .Dark) { i => SettingsMsg.Disk(i) }
+            }
+            v.row("net", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                v.text_box("net-l", "Network", .Fixed(150.0), .Hug, ui.StyleId.none())
+                ui.kit.segments(mut v, "net-s", NETWORK_LABELS, if st.s.network == "nat" { 1 } else { 0 }, 380.0, .Dark) { i => SettingsMsg.Network(i) }
+            }
+            v.text("usage", usage_line(st), muted)
+        }
+        v.col("repos", ui.Box { gap: 8.0, style: card, h: .Fill }) { mut v =>
+            v.text("repos-h", "Repositories this runner serves", heading)
+            v.scroll("repo-list", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+                for i in 0..st.repos.len() {
+                    let on = st.s.repos.contains(st.repos[i])
+                    ui.kit.checkbox(mut v, "repo-${i}", st.repos[i], if on { .Checked } else { .Unchecked }, SettingsMsg.Repo(i), .Dark)
+                }
+            }
+            v.row("add", ui.Box { gap: 8.0, align: .End }) { mut v =>
+                v.field("new-repo", "Add owner/name", st.new_repo, ui.FieldSpec {}) { move t => SettingsMsg.NewRepo(move t) }
+                ui.kit.button(mut v, "add-b", "Add", ui.kit.ButtonStyle {}, .Dark, SettingsMsg.AddRepo)
+            }
+        }
+        v.text("users-h", "GitHub users whose runs may use this Mac (comma-separated)", heading)
+        v.field("users", "GitHub logins", st.users, ui.FieldSpec {}) { move t => SettingsMsg.Users(move t) }
+        v.text("note", st.note, muted)
+        v.row("buttons", ui.Box { gap: 10.0, justify: .End }) { mut v =>
+            ui.kit.button(mut v, "cancel", "Cancel", ui.kit.ButtonStyle {}, .Dark, SettingsMsg.Cancel)
+            ui.kit.button(mut v, "save", "Save", ui.kit.ButtonStyle { kind: .Primary }, .Dark, SettingsMsg.Save)
+        }
+    }
+}
+
+/// Applies a change; Save writes the settings and asks the runner to pick them up.
+pub fn on_settings(mut st: SettingsState, move msg: SettingsMsg, mut cmds: ui.Cmds<SettingsMsg>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match move msg {
+        .Count(i) => st.s.vm_count = i + 1
+        .Cpu(i) => st.s.vm_cpu = VM_CPU_CHOICES[i]
+        .Memory(i) => st.s.vm_memory_gb = VM_MEMORY_CHOICES[i]
+        .Disk(i) => st.s.vm_disk_gb = VM_DISK_CHOICES[i]
+        .Network(i) => st.s.network = if i == 1 { "nat" } else { "softnet" }
+        .Repo(i) => {
+            let name = st.repos[i].clone()
+            if st.s.repos.contains(name) { st.s.repos.retain { r => r != name } } else { st.s.repos.push(name) }
+        }
+        .Users(t) => st.users = t
+        .NewRepo(t) => st.new_repo = t
+        .AddRepo => {
+            let name = st.new_repo.trim()
+            if name.contains("/") && !st.repos.contains(name) { st.repos.push(name.clone()) }
+            if name.contains("/") && !st.s.repos.contains(name) { st.s.repos.push(name.clone()) }
+            st.new_repo = ""
+        }
+        .Save => {
+            st.s.allowed_users = split_words(st.users)
+            try {
+                save_settings(st.s)?
+                apply_settings()
+                cmds.quit()
+            } catch {
+                std.sys.IoError { path, .. } => st.note = "Could not save to $path"
+                std.Malformed { .. } => st.note = "Could not save the settings"
+            }
+        }
+        .Cancel => cmds.quit()
+    }
+}
+
+/// For the shell dispatcher (until it moves into this app): require approval for
+/// external PRs on the configured repositories, then restart the dispatcher once its
+/// running jobs are done. Runs detached; output goes to logs/settings.log.
+pub fn apply_settings() needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let root = root_dir()
+    if root.is_empty() { return }
+    let script = "cd \"$root\" && { bin/protect-repos.sh; bin/ctl.sh restart; } >>logs/settings.log 2>&1"
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(std.sys.argv_command(["/bin/bash", "-c", script]), opts) catch {
+        std.sys.IoError { .. } => return
+    }
+    match child.detach() {
+        .Ok(_) => ()
+        .Err(std.sys.IoDetachError { child: c, .. }) => c.abort()
+    }
+}
+
+pub fn settings_main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost } {
+    let st = settings_state()
+    ui.app.run("Runner Octopus Settings", 640.0, 760.0, move st, draw_settings,
+        { mut s, move m, mut c => on_settings(mut s, move m, mut c) })
+}
+
+test "usage warns when the VMs take too much" {
+    let st = SettingsState { s: Settings { vm_count: 2, vm_cpu: 8, vm_memory_gb: 24 }, repos: [], users: "", new_repo: "", host_cpus: 10, host_gb: 32, note: "" }
+    let line = usage_line(st)
+    assert line.contains("16 of 10 CPU cores") && line.contains("More cores") && line.contains("less than 8 GB")
+    st.s.vm_cpu = 4
+    st.s.vm_memory_gb = 8
+    assert !usage_line(st).contains("More cores")
+}
+
+test "command_output captures stdout" {
+    provide { std.sys.Host } {
+        assert command_output(["/bin/echo", "hello"]) == "hello"
+        assert command_output(["/usr/bin/false"]) == ""
+    }
+}
+
+test "clicks edit the settings" {
+    provide { std.sys.Host } {
+        let st = SettingsState { s: Settings { repos: ["a/b"] }, repos: ["a/b", "c/d"], users: "", new_repo: "", host_cpus: 10, host_gb: 64, note: "" }
+        let cmds = ui.Cmds.new<SettingsMsg>()
+        on_settings(mut st, SettingsMsg.Repo(1), mut cmds)
+        assert st.s.repos == ["a/b", "c/d"]
+        on_settings(mut st, SettingsMsg.Repo(0), mut cmds)
+        assert st.s.repos == ["c/d"]
+        on_settings(mut st, SettingsMsg.NewRepo("e/f"), mut cmds)
+        on_settings(mut st, SettingsMsg.AddRepo, mut cmds)
+        assert st.repos.contains("e/f") && st.s.repos.contains("e/f") && st.new_repo == ""
+        on_settings(mut st, SettingsMsg.NewRepo("not-a-repo"), mut cmds)
+        on_settings(mut st, SettingsMsg.AddRepo, mut cmds)
+        assert !st.repos.contains("not-a-repo")
+        on_settings(mut st, SettingsMsg.Count(0), mut cmds)
+        on_settings(mut st, SettingsMsg.Memory(3), mut cmds)
+        on_settings(mut st, SettingsMsg.Network(1), mut cmds)
+        assert st.s.vm_count == 1 && st.s.vm_memory_gb == 24 && st.s.network == "nat"
+        assert cmds.is_empty()
+    }
+}

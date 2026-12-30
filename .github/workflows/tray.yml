@@ -48,7 +48,7 @@ jobs:
           pkill -x runner-octopus
       - name: README screenshot (service on, a build running, recent builds)
         run: |
-          printf 'GITHUB_REPOS="jonnyzzz/github-runner-mac jonnyzzz/redvig jonnyzzz/ratchet-ide jonnyzzz/jo-keyring"\nALLOWED_ACTORS=nobody\nVM_DISK_GB=120\nNET_MODE=softnet\n' > config.env
+          printf 'GITHUB_REPOS="jonnyzzz/github-runner-mac jonnyzzz/redvig jonnyzzz/ratchet-ide jonnyzzz/jo-keyring"\nALLOWED_ACTORS=jonnyzzz\nVM_DISK_GB=120\nNET_MODE=softnet\n' > config.env
           apps/tray/demo/seed.sh "$PWD"
           bin/ctl.sh menu
           # 2 runners, one building, last build passed: dot half green, half gray.
@@ -63,6 +63,17 @@ jobs:
           screencapture -x -R "$rect" /tmp/menu.png
           screencapture -x /tmp/screen-demo.png
           pkill -x runner-octopus
+      - name: Settings window screenshot
+        run: |
+          # Imported from the demo config.env above (no settings.json yet).
+          rm -f "$HOME/Library/Application Support/Runner Octopus/settings.json"
+          open --env GITHUB_RUNNER_MAC_ROOT="$PWD" -n "apps/tray/build/Runner Octopus.app" --args --settings
+          sleep 10
+          pid="$(pgrep -f 'runner-octopus --settings')"
+          rect="$(swift apps/tray/demo/window-bounds.swift "$pid" 0)"
+          echo "settings bounds: $rect"
+          screencapture -x -R "$rect" /tmp/settings.png
+          pkill -f 'runner-octopus --settings'
       - name: Package
         run: |
           cd apps/tray/build
@@ -81,6 +92,7 @@ jobs:
           name: screenshot
           path: |
             /tmp/screen-demo.png
+            /tmp/settings.png
             /tmp/menu.png
           if-no-files-found: ignore
           retention-days: 7
