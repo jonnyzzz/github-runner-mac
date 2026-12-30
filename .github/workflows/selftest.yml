@@ -1,0 +1,25 @@
+# End-to-end check of the ephemeral Tart runner: runs in a fresh VM and proves
+# nothing from a previous job survived.
+name: runner self-test
+on:
+  push:
+    paths: [".github/workflows/selftest.yml", "bin/**", "guest/**", "lib/**"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  vm:
+    runs-on: [self-hosted, macOS, tart]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Where am I
+        run: |
+          sw_vers
+          echo "host: $(hostname)  model: $(sysctl -n hw.model)  cpus: $(sysctl -n hw.ncpu)"
+          echo "runner: $RUNNER_NAME  actor: $GITHUB_TRIGGERING_ACTOR"
+          sysctl -n kern.hv_vmm_present | grep -q 1 && echo "inside a VM: yes"
+      - name: Fresh VM (no leftovers from previous jobs)
+        run: |
+          test ! -e ~/selftest-marker || { echo "marker from a previous job found"; exit 1; }
+          date > ~/selftest-marker

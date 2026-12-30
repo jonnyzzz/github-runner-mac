@@ -14,9 +14,7 @@ t0=$SECONDS
 tart clone "$GOLDEN_VM" "$VM_NAME"
 tart set "$VM_NAME" --random-mac
 log "Cloned in $((SECONDS - t0))s"
-# shellcheck disable=SC2046
-tart run "${TART_RUN_FLAGS[@]}" $(net_args) "$VM_NAME" >"$LOG_DIR/$VM_NAME.tart.log" 2>&1 &
-TART_PID=$!
+boot_vm "$VM_NAME" "$LOG_DIR/$VM_NAME.tart.log" || die "VM $VM_NAME failed to start (see $LOG_DIR/$VM_NAME.tart.log)"
 wait_for_agent "$VM_NAME" || die "guest agent did not come up"
 log "Booted in $((SECONDS - t0))s, IP $(tart ip "$VM_NAME")"
 

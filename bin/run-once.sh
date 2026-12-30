@@ -59,9 +59,7 @@ log "[$REPO] Cloning $GOLDEN_VM -> $VM_NAME"
 tart clone "$GOLDEN_VM" "$VM_NAME"
 tart set "$VM_NAME" --random-mac
 
-# shellcheck disable=SC2046
-tart run "${TART_RUN_FLAGS[@]}" $(net_args) "$VM_NAME" >"$LOG_DIR/$VM_NAME.tart.log" 2>&1 &
-TART_PID=$!
+boot_vm "$VM_NAME" "$LOG_DIR/$VM_NAME.tart.log" || die "VM $VM_NAME failed to start (see $LOG_DIR/$VM_NAME.tart.log)"
 wait_for_agent "$VM_NAME" || die "guest agent did not come up in ${BOOT_TIMEOUT}s"
 log "[$REPO] VM $VM_NAME up ($(tart ip "$VM_NAME" 2>/dev/null || echo 'no ip')); starting runner in the guest"
 

@@ -110,3 +110,23 @@ net_args() {
 
 # Common `tart run` flags: headless, no host clipboard/audio/USB, no shared dirs.
 TART_RUN_FLAGS=(--no-graphics --no-audio --no-clipboard --no-usb-accessories)
+
+# boot_vm VM LOGFILE: start the VM headless in the background; sets TART_PID.
+# Virtualization.framework occasionally fails a start right after a clone
+# ("Internal Virtualization error"), so a start that dies within seconds is retried.
+TART_PID=""
+boot_vm() {
+  local vm="$1" logfile="$2" attempt
+  for attempt in 1 2 3; do
+    # shellcheck disable=SC2046
+    tart run "${TART_RUN_FLAGS[@]}" $(net_args) "$vm" >>"$logfile" 2>&1 &
+    TART_PID=$!
+    sleep 5
+    kill -0 "$TART_PID" 2>/dev/null && return 0
+    wait "$TART_PID" 2>/dev/null
+    log "tart run $vm failed (attempt $attempt): $(tail -1 "$logfile")"
+    TART_PID=""
+    sleep $((attempt * 5))
+  done
+  return 1
+}

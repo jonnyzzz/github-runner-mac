@@ -26,9 +26,7 @@ tart set "$GOLDEN_VM" --cpu "$VM_CPU" --memory "$VM_MEMORY_MB"
 vm_running "$GOLDEN_VM" && die "$GOLDEN_VM is running; stop it first"
 
 log "Booting $GOLDEN_VM to refresh the guest"
-# shellcheck disable=SC2046
-tart run "${TART_RUN_FLAGS[@]}" $(net_args) "$GOLDEN_VM" >"$LOG_DIR/golden-run.log" 2>&1 &
-TART_PID=$!
+boot_vm "$GOLDEN_VM" "$LOG_DIR/golden-run.log" || die "VM $GOLDEN_VM failed to start (see $LOG_DIR/golden-run.log)"
 trap 'tart stop "$GOLDEN_VM" >/dev/null 2>&1 || true; wait "$TART_PID" 2>/dev/null || true' EXIT
 
 wait_for_agent "$GOLDEN_VM" || die "guest agent did not come up (see $LOG_DIR/golden-run.log)"
@@ -37,7 +35,6 @@ wait_for_agent "$GOLDEN_VM" || die "guest agent did not come up (see $LOG_DIR/go
 tart exec -i "$GOLDEN_VM" /bin/bash -s -- "$GUEST_RUNNER_DIR" < "$ROOT_DIR/guest/refresh-guest.sh"
 
 log "Shutting down $GOLDEN_VM"
-tart exec "$GOLDEN_VM" sudo -n shutdown -h now >/dev/null 2>&1 || true
-for _ in $(seq 1 60); do vm_running "$GOLDEN_VM" || break; sleep 2; done
-vm_running "$GOLDEN_VM" && tart stop "$GOLDEN_VM"
+# Graceful stop (guest already ran `sync`); forced only after the timeout.
+tart stop --timeout 60 "$GOLDEN_VM"
 log "Golden VM $GOLDEN_VM is ready"
