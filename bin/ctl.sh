@@ -4,6 +4,7 @@
 #   ctl.sh status            service state, then one line per busy slot
 #   ctl.sh history [N]       last N builds, newest first
 #   ctl.sh service on|off    install+start / stop+uninstall the dispatcher LaunchAgent
+#   ctl.sh restart           restart the dispatcher once running jobs finish (new config)
 #   ctl.sh login on|off|status   start the tray app at login
 #   ctl.sh install-tray APP  install a built tray .app to ~/Applications, enable login, launch it
 #   ctl.sh menu              the tray menu, ready to render (see below)
@@ -41,7 +42,7 @@ cmd_status() {
   for f in "$LOG_DIR"/slot-*.state; do
     [[ -e "$f" ]] || continue
     slot="${f##*/slot-}"; slot="${slot%.state}"
-    IFS=$'\t' read -r repo vm since <"$f" || continue
+    IFS=$'\t' read -r repo vm since _ <"$f" || continue
     log="$LOG_DIR/$vm.runner.log"
     job="$(sed -n 's/.*Running job: //p' "$log" 2>/dev/null | head -1 | tr -d '\t\r')"
     if [[ -n "$job" ]]; then state=running
@@ -67,6 +68,24 @@ cmd_service() {
     off) "$ROOT_DIR/bin/install-service.sh" -u ;;
     *)   die "usage: ctl.sh service on|off" ;;
   esac
+}
+
+# Restarting the dispatcher stops its slots and kills their jobs, so drain first: the
+# dispatcher starts no new VMs while logs/drain exists (the new one removes it), and the
+# restart waits until no slot is left.
+cmd_restart() {
+  launchctl print "gui/$UID/$SERVICE_LABEL" >/dev/null 2>&1 || die "the service is off: bin/ctl.sh service on"
+  touch "$LOG_DIR/drain"
+  sleep $((POLL_INTERVAL + 5))   # a dispatch already under way gets to write its slot state
+  local n
+  while n="$(cmd_status | grep -c '^slot' || true)"; (( n > 0 )); do
+    log "Waiting for $n slot(s) to finish; no new jobs start meanwhile"
+    sleep 15
+  done
+  launchctl print "gui/$UID/$SERVICE_LABEL" >/dev/null 2>&1 \
+    || die "the service stopped while waiting (bin/ctl.sh service off, or switched off under System Settings > Login Items)"
+  launchctl kickstart -k "gui/$UID/$SERVICE_LABEL" || die "launchctl kickstart failed"
+  log "Dispatcher restarted"
 }
 
 write_tray_plist() {
@@ -204,6 +223,7 @@ case "${1:-}" in
   status)       cmd_status ;;
   history)      cmd_history "${2:-15}" ;;
   service)      cmd_service "${2:-}" ;;
+  restart)      cmd_restart ;;
   login)        cmd_login "${2:-status}" ;;
   install-tray) cmd_install_tray "${2:-}" ;;
   *)            sed -n '2,15p' "$0"; exit 1 ;;

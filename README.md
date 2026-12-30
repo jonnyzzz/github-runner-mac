@@ -196,10 +196,15 @@ builds the app there.
 | Task | Command |
 |---|---|
 | Service status / logs | `bin/ctl.sh status`, `logs/dispatcher.log`, `logs/<vm>.runner.log` |
-| Restart after a config change | `launchctl kickstart -k gui/$UID/dev.github-runner-mac.dispatcher` |
+| Restart after a config change | `bin/ctl.sh restart`: waits for running jobs, starts no new ones meanwhile (`launchctl kickstart -k` would kill them) |
 | Update the golden image (new runner) | `bin/prepare-golden.sh` (`--rebuild` re-pulls the base image) |
 | Check the VM lifecycle | `bin/smoke-test.sh`, `bin/test-guard.sh` |
 | Check the repositories' approval policy | `bin/protect-repos.sh --check` |
+
+The dispatcher is a LaunchAgent, so macOS lists it under System Settings > General >
+Login Items > *Allow in the Background* (as a script by an unknown developer).
+Switching it off there stops the runner at once and kills running jobs, like
+`bin/ctl.sh service off`.
 
 At most 2 macOS VMs can run on one Mac, and that includes a running dev VM, which the
 dispatcher counts.

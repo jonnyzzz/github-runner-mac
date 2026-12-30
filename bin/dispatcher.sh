@@ -5,9 +5,9 @@
 # this Mac (see allowed_run_ids in lib/common.sh). For each such job, if a slot is free
 # (max RUNNER_COUNT, and at most 2 macOS VMs on the host in total), it starts
 # bin/run-once.sh SLOT REPO FORK_OK: a fresh VM with a single-use runner for that repo.
-# Runners still waiting for their job count as "pending", so one queued job never gets
-# two VMs. A runner that just took its job stays "pending" for ASSIGN_GRACE seconds,
-# because the API keeps reporting that job as queued for a while after assignment.
+# Slots whose runner still waits for a job count as "pending", and so do slots whose
+# runner took a job the API doesn't show it on yet (the API lists a job as queued for a
+# few seconds after a runner took it). So one queued job never gets two VMs.
 #
 # Written for macOS /bin/bash 3.2 (no associative arrays).
 source "$(dirname "$0")/../lib/common.sh"
@@ -32,8 +32,6 @@ REPOS=($GITHUB_REPOS)
 REPO_FORK_OK=()   # index = position in REPOS
 SLOT_PID=()       # index = slot number
 SLOT_REPO=()
-SLOT_ASSIGNED=()  # index = slot number; $SECONDS when its runner was first seen running a job
-ASSIGN_GRACE=60
 
 # Job VMs left behind by a crash, reboot or forced kill. Only our namespace is touched.
 sweep_vms() {
@@ -88,31 +86,28 @@ reap() {
     if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
       rc=0; wait "$pid" 2>/dev/null || rc=$?
       log "Slot $i (${SLOT_REPO[$i]:-}) finished, rc=$rc"
-      SLOT_PID[$i]=""; SLOT_REPO[$i]=""; SLOT_ASSIGNED[$i]=""
+      SLOT_PID[$i]=""; SLOT_REPO[$i]=""
     fi
   done
 }
 
-# Records when each slot's runner took its job. Runs in the main shell (pending_for
-# runs in a subshell, so it can only read SLOT_ASSIGNED).
-note_assignments() {
-  local i
-  for i in $(seq 1 "$RUNNER_COUNT"); do
-    [[ -n "${SLOT_PID[$i]:-}" && -z "${SLOT_ASSIGNED[$i]:-}" ]] || continue
-    grep -q 'Running job' "$LOG_DIR/slot-$i.current" 2>/dev/null && SLOT_ASSIGNED[$i]=$SECONDS
-  done
-  return 0
-}
-
-# Slots for REPO whose runner has no job yet, or took it less than ASSIGN_GRACE seconds
-# ago (so its job may still be listed as queued).
+# Slots for REPO that account for one of the jobs CENSUS (job_census) lists as queued:
+# the runner waits for a job, or took one that the census doesn't show it on, which
+# means the API still lists that job as queued. A slot that took a job the census shows
+# as taken by it, or whose single-use runner is done, accounts for nothing queued.
 pending_for() {
-  local repo="$1" i n=0
+  local repo="$1" census="$2" i n=0 runner log
   for i in $(seq 1 "$RUNNER_COUNT"); do
     [[ -n "${SLOT_PID[$i]:-}" && "${SLOT_REPO[$i]:-}" == "$repo" ]] || continue
-    if [[ -z "${SLOT_ASSIGNED[$i]:-}" ]] || (( SECONDS - SLOT_ASSIGNED[$i] < ASSIGN_GRACE )); then
-      n=$((n + 1))
+    log="$LOG_DIR/slot-$i.current"
+    grep -q 'completed with result' "$log" 2>/dev/null && continue
+    if grep -q 'Running job' "$log" 2>/dev/null; then
+      runner="$(cut -f4 "$LOG_DIR/slot-$i.state" 2>/dev/null)"
+      [[ -n "$runner" ]] && grep -qxF "taken $runner" <<<"$census" && continue
+      grep -q '^queued ' <<<"$census" \
+        && log "[$repo] Slot $i's runner took a job the API still lists as queued; not starting another VM for it"
     fi
+    n=$((n + 1))
   done
   echo "$n"
 }
@@ -136,7 +131,7 @@ free_slot() {
 }
 
 sweep_vms
-rm -f "$LOG_DIR"/slot-*.current "$LOG_DIR"/slot-*.state
+rm -f "$LOG_DIR"/slot-*.current "$LOG_DIR"/slot-*.state "$LOG_DIR/drain"
 vm_exists "$GOLDEN_VM" || die "golden VM $GOLDEN_VM missing: run bin/prepare-golden.sh"
 sweep_runners
 refresh_fork_gate
@@ -145,21 +140,23 @@ last_maintenance=$SECONDS
 log "Serving: ${REPOS[*]} | actors: $ALLOWED_ACTORS | label: $REQUIRED_LABEL | slots: $RUNNER_COUNT | net: $NET_MODE"
 while true; do
   reap
-  note_assignments
   if (( SECONDS - last_maintenance > 600 )); then
     refresh_fork_gate
     sweep_runners
     last_maintenance=$SECONDS
   fi
-  if free_slot >/dev/null; then
+  # logs/drain (bin/ctl.sh restart): start no new VMs, let running ones finish.
+  if [[ ! -e "$LOG_DIR/drain" ]] && free_slot >/dev/null; then
     for i in "${!REPOS[@]}"; do
       repo="${REPOS[$i]}"; fork_ok="${REPO_FORK_OK[$i]:-false}"
-      queued="$(queued_jobs "$repo" "$fork_ok")" || { log "[$repo] API error while polling"; continue; }
-      need=$(( queued - $(pending_for "$repo") ))
+      census="$(job_census "$repo" "$fork_ok")" || { log "[$repo] API error while polling"; continue; }
+      queued="$(grep -c '^queued ' <<<"$census" || true)"
+      pending="$(pending_for "$repo" "$census")"
+      need=$(( queued - pending ))
       while (( need > 0 )) && slot="$(free_slot)"; do
-        log "[$repo] $queued queued job(s) for us -> slot $slot"
+        log "[$repo] Queued job(s) $(sed -n 's/^queued //p' <<<"$census" | tr '\n' ' ')(minus $pending pending) -> slot $slot"
         "$ROOT_DIR/bin/run-once.sh" "$slot" "$repo" "$fork_ok" &
-        SLOT_PID[$slot]=$!; SLOT_REPO[$slot]="$repo"; SLOT_ASSIGNED[$slot]=""
+        SLOT_PID[$slot]=$!; SLOT_REPO[$slot]="$repo"
         need=$((need - 1))
       done
       free_slot >/dev/null || break

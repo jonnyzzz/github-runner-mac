@@ -86,7 +86,7 @@ trap 'exit 130' INT TERM
 rm -f "$CURRENT_LINK"
 : >"$RUNNER_LOG"
 ln -s "$RUNNER_LOG" "$CURRENT_LINK"
-printf '%s\t%s\t%s\n' "$REPO" "$VM_NAME" "$STARTED_AT" >"$STATE_FILE"
+printf '%s\t%s\t%s\t%s\n' "$REPO" "$VM_NAME" "$STARTED_AT" "$RUNNER_NAME" >"$STATE_FILE"
 
 vm_exists "$VM_NAME" && die "VM $VM_NAME already exists; not touching it"
 

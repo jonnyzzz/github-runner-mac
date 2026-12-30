@@ -128,19 +128,24 @@ allowed_run_ids() {
   done | sort -u
 }
 
-# Number of queued jobs in REPO that this runner may take: the run is allowed (above),
-# the job asks for REQUIRED_LABEL, and every `runs-on` label is in RUNNER_LABELS.
-queued_jobs() {
-  local repo="$1" fork_ok="$2" run_ids id n total=0
+# The jobs of REPO's allowed runs (allowed_run_ids) that matter for dispatching, one per line:
+#   queued ID     queued, asks for REQUIRED_LABEL, and all its labels are in RUNNER_LABELS
+#   taken NAME    taken by the runner named NAME (any status but queued)
+# Status and runner_name come from the same API response, so a job the API still lists as
+# queued has no runner yet in this answer either.
+job_census() {
+  local repo="$1" fork_ok="$2" run_ids id
   run_ids="$(allowed_run_ids "$repo" "$fork_ok")" || return 1
   for id in $run_ids; do
-    n="$(gh_get "/repos/$repo/actions/runs/$id/jobs?filter=latest&per_page=100" \
-      "[.jobs[] | (.labels | map(ascii_downcase)) as \$l | select(.status == \"queued\"
-         and (\$l | index(\"$REQUIRED_LABEL\" | ascii_downcase)) != null
-         and (\$l - (\"$RUNNER_LABELS\" | ascii_downcase | split(\",\")) | length) == 0)] | length")" || return 1
-    total=$((total + n))
+    gh_get "/repos/$repo/actions/runs/$id/jobs?filter=latest&per_page=100" \
+      ".jobs[] | (.labels | map(ascii_downcase)) as \$l |
+        if .status == \"queued\"
+           and (\$l | index(\"$REQUIRED_LABEL\" | ascii_downcase)) != null
+           and (\$l - (\"$RUNNER_LABELS\" | ascii_downcase | split(\",\")) | length) == 0
+        then \"queued \\(.id)\"
+        elif .status != \"queued\" and (.runner_name // \"\") != \"\" then \"taken \\(.runner_name)\"
+        else empty end" || return 1
   done
-  echo "$total"
 }
 
 vm_exists()  { tart list --format json | jq -e --arg n "$1" 'any(.[]; .Name == $n)' >/dev/null; }
