@@ -64,13 +64,18 @@ cmd_install_tray() {
   local src="${1:?usage: ctl.sh install-tray PATH/TO/Runner Octopus.app}"
   [[ -x "$src/Contents/MacOS/runner-octopus" ]] || die "$src is not a Runner Octopus app bundle"
   mkdir -p "$HOME/Applications" "$SUPPORT_DIR"
-  # Quitting the app stops the dispatcher; its jobs are ended (GitHub is told).
+  # Replacing the app stops its dispatcher: not while jobs run (Quit from its menu can
+  # wait for them).
+  compgen -G "$LOG_DIR/slot-*.state" >/dev/null && die "jobs are running: use Quit in the Runner Octopus menu (Quit when they finish), then install"
+  [[ -n "$(service_pid)" ]] && touch "$LOG_DIR/stop"
   pkill -x runner-octopus 2>/dev/null || true
+  local i
+  for i in $(seq 1 20); do pgrep -x runner-octopus >/dev/null || break; sleep 0.5; done
   rm -rf "$APP_DIR" && ditto "$src" "$APP_DIR"
   xattr -dr com.apple.quarantine "$APP_DIR" 2>/dev/null || true
   # Lets the app find this checkout.
   printf '%s\n' "$ROOT_DIR" >"$SUPPORT_DIR/root"
-  open "$APP_DIR"
+  open "$APP_DIR" || { sleep 2; open "$APP_DIR"; }
   log "Installed and started $APP_DIR (Start at login: in its menu)"
 }
 
