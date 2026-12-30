@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Test the in-VM guard (guest/job-started-hook.sh) in a throwaway VM, installed the
-# same way bin/run-once.sh installs it. No GitHub involved.
+# same way a job slot (apps/tray/slot.blood) installs it. No GitHub involved.
 #   allowed actor + push                                   -> allowed
 #   outsider + fork pull_request, gate verified (FORK_OK)  -> allowed
 #   allowed actor + pull_request_target                     -> denied, and the VM powers off

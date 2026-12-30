@@ -425,7 +425,7 @@ fn dispatch(root: str, s: Settings, gh: Gh, fork_ok: [bool], mut slots: Vec<Slot
     }
 }
 
-/// After a slot's run-once.sh exited: a job that started but never finished is reported
+/// After a slot process exited: a job that started but never finished is reported
 /// to GitHub.
 fn finish_slot(gh: Gh, logs: str, move sl: Slot, why: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
     let Slot { n, repo, started, child } = move sl

@@ -29,7 +29,7 @@ dispatcher as its own child process, and "Start at login" is an ordinary login i
   │      macOS, ARM64, tart]         │  jobs, by job ID │  └ runner-octopus --serve  (dispatcher) │
   │ run by you, or an external PR    │◄─────────────────┤     for each allowed queued job, if a   │
   │ you approved                     │  single-use      │     VM slot is free (1 or 2):           │
-  │                                  │  runner config   │     └ bin/run-once.sh SLOT REPO         │
+  │                                  │  runner config   │     └ runner-octopus --slot N REPO      │
   └──────────────▲───────────────────┘◄─────────────────┤        1. JIT config (one job only)     │
                  │ exactly one job                      │        2. tart clone golden → ghr-job-… │
   ┌──────────────┴───────────────────────────┐          │        3. tart run (headless)           │
@@ -118,7 +118,7 @@ approve them. Four layers enforce this:
    (`pull_request_target`, `workflow_run`, `issue_comment`, …).
 3. **The guard in the VM.** A single-use runner can be handed *any* queued job of its
    repository, so `guest/job-started-hook.sh` runs as the runner's job-started hook before
-   the first step and re-checks the run. Before starting the runner, `run-once.sh` verifies
+   the first step and re-checks the run. Before starting the runner, the slot verifies
    the hook's SHA-256 inside the VM and refuses to start on a mismatch. A refused job is
    *killed*: the runner processes die and the VM powers off, because a failing hook alone
    would still let `if: always()` steps run.
@@ -203,8 +203,8 @@ shasum -a 256 -c runner-octopus.zip.sha256 && ditto -x -k runner-octopus.zip /tm
 cd - && bin/ctl.sh install-tray "/tmp/ro/Runner Octopus.app"   # → ~/Applications, and starts it
 ```
 
-The app finds this checkout (for the golden VM scripts and `bin/run-once.sh`) through the
-path `install-tray` saves.
+The app finds this checkout (for the guard hook in `guest/` and the golden VM scripts)
+through the path `install-tray` saves.
 
 ### Inside the app
 
@@ -212,6 +212,7 @@ path `install-tray` saves.
 |---|---|
 | `apps/tray/main.blood` | Menu bar icon, menu, dialogs, login item: AppKit through Blood's `pkg/objc` |
 | `apps/tray/serve.blood` | The dispatcher (`runner-octopus --serve`) |
+| `apps/tray/slot.blood` | One job (`runner-octopus --slot`): JIT config, clone, boot, guard, runner in the VM, history, cleanup |
 | `apps/tray/github.blood` | GitHub REST client and the run and job filters (`pkg/http`, `tls.awslc`) |
 | `apps/tray/control.blood` | How the app starts, drains and stops the dispatcher |
 | `apps/tray/settings.blood`, `settings_window.blood` | Settings and their window (Blood's `pkg/ui`) |
@@ -266,7 +267,6 @@ dispatcher counts.
 | Path | What |
 |---|---|
 | `apps/tray/` | Runner Octopus (Blood): the app, its dispatcher, Settings, icon, `demo/` (screenshot state, VM only) |
-| `bin/run-once.sh` | One job: JIT config, clone, boot, guard, runner, history, cleanup (started by the dispatcher) |
 | `bin/prepare-golden.sh`, `guest/refresh-guest.sh` | Build or refresh the golden VM (the guest part runs inside it) |
 | `guest/job-started-hook.sh` | The guard inside each job VM |
 | `bin/ctl.sh` | Status, history and the menu text for the app; `install-tray` |
