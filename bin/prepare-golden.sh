@@ -1,40 +1,47 @@
 #!/usr/bin/env bash
 # Build (or refresh) the golden VM that every job VM is cloned from.
 #
-#   bin/prepare-golden.sh            create the golden VM if missing, then refresh it
-#   bin/prepare-golden.sh --rebuild  re-pull BASE_IMAGE and recreate the golden VM
+#   bin/prepare-golden.sh            refresh the golden VM (create it if missing)
+#   bin/prepare-golden.sh --rebuild  re-pull BASE_IMAGE and build the golden VM from it
 #
-# "Refresh" boots the golden VM once and, inside the guest, updates the GitHub
-# Actions runner to the latest release so job VMs don't self-update on every job.
+# The refresh never touches the live golden VM: it clones a staging VM, boots it, runs
+# guest/refresh-guest.sh INSIDE it (latest Actions runner, SSH/Screen Sharing off),
+# validates it, shuts it down, and only then replaces the golden VM with it.
 source "$(dirname "$0")/../lib/common.sh"
 LOG_TAG=golden
 require_tools
 
-if [[ "${1:-}" == "--rebuild" ]]; then
+STAGING="${GOLDEN_VM}-staging"
+SOURCE="$GOLDEN_VM"
+if [[ "${1:-}" == "--rebuild" ]] || ! vm_exists "$GOLDEN_VM"; then
   tart pull "$BASE_IMAGE"
-  vm_exists "$GOLDEN_VM" && tart delete "$GOLDEN_VM"
+  SOURCE="$BASE_IMAGE"
 fi
 
-if ! vm_exists "$GOLDEN_VM"; then
-  log "Cloning $BASE_IMAGE -> $GOLDEN_VM"
-  tart clone "$BASE_IMAGE" "$GOLDEN_VM"
-fi
+if vm_exists "$STAGING"; then tart stop "$STAGING" >/dev/null 2>&1 || true; tart delete "$STAGING"; fi
+TART_PID=""
+trap 'set +e; [[ -n "$TART_PID" ]] && { tart stop --timeout 30 "$STAGING" >/dev/null 2>&1; wait "$TART_PID" 2>/dev/null; }
+      vm_exists "$STAGING" && tart delete "$STAGING"' EXIT
 
-tart set "$GOLDEN_VM" --cpu "$VM_CPU" --memory "$VM_MEMORY_MB"
-[[ -n "$VM_DISK_GB" ]] && tart set "$GOLDEN_VM" --disk-size "$VM_DISK_GB"
+log "Cloning $SOURCE -> $STAGING"
+tart clone "$SOURCE" "$STAGING"
+tart set "$STAGING" --cpu "$VM_CPU" --memory "$VM_MEMORY_MB"
+[[ -n "$VM_DISK_GB" ]] && tart set "$STAGING" --disk-size "$VM_DISK_GB"
 
-vm_running "$GOLDEN_VM" && die "$GOLDEN_VM is running; stop it first"
-
-log "Booting $GOLDEN_VM to refresh the guest"
-boot_vm "$GOLDEN_VM" "$LOG_DIR/golden-run.log" || die "VM $GOLDEN_VM failed to start (see $LOG_DIR/golden-run.log)"
-trap 'tart stop "$GOLDEN_VM" >/dev/null 2>&1 || true; wait "$TART_PID" 2>/dev/null || true' EXIT
-
-wait_for_agent "$GOLDEN_VM" || die "guest agent did not come up (see $LOG_DIR/golden-run.log)"
+log "Booting $STAGING to refresh the guest"
+boot_vm "$STAGING" "$LOG_DIR/golden-run.log" || die "VM $STAGING failed to start (see $LOG_DIR/golden-run.log)"
+wait_for_agent "$STAGING" || die "guest agent did not come up (see $LOG_DIR/golden-run.log)"
 
 # The script is piped over stdin and executed by bash *inside the guest*.
-tart exec -i "$GOLDEN_VM" /bin/bash -s -- "$GUEST_RUNNER_DIR" < "$ROOT_DIR/guest/refresh-guest.sh"
+tart exec -i "$STAGING" /bin/bash -s -- "$GUEST_RUNNER_DIR" < "$ROOT_DIR/guest/refresh-guest.sh" \
+  || die "guest refresh failed; the golden VM was not changed"
 
-log "Shutting down $GOLDEN_VM"
-# Graceful stop (guest already ran `sync`); forced only after the timeout.
-tart stop --timeout 60 "$GOLDEN_VM"
+log "Shutting down $STAGING"
+tart stop --timeout 60 "$STAGING"
+wait "$TART_PID" 2>/dev/null || true
+TART_PID=""
+
+# Promote. A job starting in this instant finds no golden VM and is retried by the dispatcher.
+vm_exists "$GOLDEN_VM" && tart delete "$GOLDEN_VM"
+tart rename "$STAGING" "$GOLDEN_VM"
 log "Golden VM $GOLDEN_VM is ready"

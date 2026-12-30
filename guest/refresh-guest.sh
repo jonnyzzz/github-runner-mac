@@ -1,24 +1,42 @@
 #!/bin/bash
-# Runs INSIDE the golden VM (piped in by bin/prepare-golden.sh). Never run on the host.
+# Runs INSIDE the staging golden VM (piped in by bin/prepare-golden.sh). Never run on the host.
 set -euo pipefail
 RUNNER_DIR="${1:-$HOME/actions-runner}"
-[[ -f ~/.zprofile ]] && source ~/.zprofile || true
+source ~/.zprofile 2>/dev/null || true
 echo "[guest] $(sw_vers -productName) $(sw_vers -productVersion) on $(uname -m)"
 
+# 1. Latest GitHub Actions runner, verified against the release's published SHA-256,
+#    extracted next to the old one and swapped in only when complete.
 latest=$(curl -fsSL https://api.github.com/repos/actions/runner/releases/latest | jq -r .tag_name | sed 's/^v//')
+[[ "$latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "[guest] bad runner version '$latest'"; exit 1; }
 current=$("$RUNNER_DIR/config.sh" --version 2>/dev/null || echo none)
 echo "[guest] actions runner: installed=$current latest=$latest"
-
 if [[ "$current" != "$latest" ]]; then
-  url="https://github.com/actions/runner/releases/download/v${latest}/actions-runner-osx-arm64-${latest}.tar.gz"
+  name="actions-runner-osx-arm64-${latest}.tar.gz"
   tmp=$(mktemp -d)
-  curl -fsSL "$url" -o "$tmp/runner.tgz"
-  rm -rf "$RUNNER_DIR" && mkdir -p "$RUNNER_DIR"
-  tar xzf "$tmp/runner.tgz" -C "$RUNNER_DIR"
-  rm -rf "$tmp"
+  curl -fsSL "https://github.com/actions/runner/releases/download/v${latest}/${name}" -o "$tmp/$name"
+  want=$(curl -fsSL "https://api.github.com/repos/actions/runner/releases/tags/v${latest}" \
+    | jq -r --arg n "$name" '.assets[] | select(.name == $n) | .digest // ""' | sed 's/^sha256://')
+  have=$(shasum -a 256 "$tmp/$name" | awk '{print $1}')
+  [[ -n "$want" && "$want" == "$have" ]] || { echo "[guest] checksum mismatch ($have vs '$want')"; exit 1; }
+  mkdir "$tmp/runner" && tar xzf "$tmp/$name" -C "$tmp/runner"
+  [[ "$("$tmp/runner/config.sh" --version)" == "$latest" ]] || { echo "[guest] new runner does not start"; exit 1; }
+  rm -rf "$RUNNER_DIR.old" && { [[ -d "$RUNNER_DIR" ]] && mv "$RUNNER_DIR" "$RUNNER_DIR.old" || true; }
+  mv "$tmp/runner" "$RUNNER_DIR" && rm -rf "$RUNNER_DIR.old" "$tmp"
   echo "[guest] actions runner updated to $("$RUNNER_DIR/config.sh" --version)"
 fi
 
-# Leave no runner registration or work dir behind in the golden image.
-rm -rf "$RUNNER_DIR/_work" "$RUNNER_DIR/.runner" "$RUNNER_DIR/.credentials" "$RUNNER_DIR/.credentials_rsaparams"
+# 2. No remote logins into job VMs: the image's admin/admin would let one job VM log
+#    into another on the shared NAT network. tart exec does not need them.
+sudo -n launchctl disable system/com.openssh.sshd || true
+sudo -n launchctl bootout system/com.openssh.sshd 2>/dev/null || true
+sudo -n launchctl disable system/com.apple.screensharing || true
+sudo -n launchctl bootout system/com.apple.screensharing 2>/dev/null || true
+echo "[guest] ssh and screen sharing disabled"
+
+# 3. Leave no runner registration, work dir or history behind in the golden image.
+rm -rf "$RUNNER_DIR/_work" "$RUNNER_DIR/.runner" "$RUNNER_DIR/.credentials" "$RUNNER_DIR/.credentials_rsaparams" \
+       "$RUNNER_DIR/_diag" ~/.runner-guard
+"$RUNNER_DIR/config.sh" --version >/dev/null
 sync
+echo "[guest] refresh OK"

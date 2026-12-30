@@ -12,6 +12,11 @@ jobs:
     runs-on: [self-hosted, macOS, tart]
     timeout-minutes: 15
     steps:
+      - name: Must run inside a fresh VM
+        run: |
+          [ "$(sysctl -n kern.hv_vmm_present)" = 1 ] || { echo "not a VM"; exit 1; }
+          test ! -e ~/selftest-marker || { echo "marker from a previous job found"; exit 1; }
+          date > ~/selftest-marker
       # v7: supports SHA-256 repositories (this one is).
       - uses: actions/checkout@v7
         with:
@@ -21,8 +26,3 @@ jobs:
           sw_vers
           echo "host: $(hostname)  model: $(sysctl -n hw.model)  cpus: $(sysctl -n hw.ncpu)"
           echo "runner: $RUNNER_NAME  actor: $GITHUB_TRIGGERING_ACTOR"
-          sysctl -n kern.hv_vmm_present | grep -q 1 && echo "inside a VM: yes"
-      - name: Fresh VM (no leftovers from previous jobs)
-        run: |
-          test ! -e ~/selftest-marker || { echo "marker from a previous job found"; exit 1; }
-          date > ~/selftest-marker

@@ -1,10 +1,12 @@
 # shellcheck shell=bash
-# Shared helpers. Source from bin/*.sh.
+# Shared helpers. Source from bin/*.sh. Written for macOS /bin/bash 3.2.
 
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+# Never let gh log HTTP bodies (they would contain JIT configs).
+unset GH_DEBUG DEBUG
 
 CONFIG_FILE="${CONFIG_FILE:-$ROOT_DIR/config.env}"
 if [[ ! -f "$CONFIG_FILE" ]]; then
@@ -15,9 +17,14 @@ fi
 source "$CONFIG_FILE"
 
 : "${GITHUB_REPOS:?set GITHUB_REPOS in config.env}"
+: "${ALLOWED_ACTORS:?set ALLOWED_ACTORS in config.env}"
 : "${RUNNER_LABELS:=self-hosted,macOS,ARM64,tart}"
+# A job must ask for this label explicitly before a VM is started for it.
+: "${REQUIRED_LABEL:=tart}"
 : "${RUNNER_GROUP_ID:=1}"
-: "${RUNNER_NAME_PREFIX:=tart}"
+# Namespace of everything this tool creates: VMs "<prefix>-job-*", "<prefix>-smoke-*",
+# runner names "<prefix>-<host>-*". Only VMs in that namespace are ever deleted.
+: "${RUNNER_NAME_PREFIX:=ghr}"
 : "${BASE_IMAGE:=ghcr.io/cirruslabs/macos-golden-gate-base:latest}"
 : "${GOLDEN_VM:=gh-runner-golden}"
 : "${VM_CPU:=4}"
@@ -26,14 +33,22 @@ source "$CONFIG_FILE"
 : "${RUNNER_COUNT:=2}"
 : "${POLL_INTERVAL:=20}"
 : "${IDLE_TIMEOUT:=600}"
-: "${ALLOWED_ACTORS:?set ALLOWED_ACTORS in config.env}"
+# Hard limit for one job VM, from boot to teardown.
+: "${JOB_TIMEOUT:=14400}"
 : "${ALLOW_APPROVED_FORK_PRS:=true}"
 : "${NET_MODE:=nat}"
 : "${GUEST_RUNNER_DIR:=/Users/admin/actions-runner}"
 : "${BOOT_TIMEOUT:=300}"
 
+case "$NET_MODE" in nat|softnet) ;; *) echo "NET_MODE must be nat or softnet, not '$NET_MODE'" >&2; exit 1 ;; esac
+[[ "$RUNNER_NAME_PREFIX" =~ ^[a-z][a-z0-9]{1,15}$ ]] || { echo "RUNNER_NAME_PREFIX must match [a-z][a-z0-9]{1,15}" >&2; exit 1; }
+[[ ",$(echo "$RUNNER_LABELS" | tr 'A-Z' 'a-z')," == *",$(echo "$REQUIRED_LABEL" | tr 'A-Z' 'a-z'),"* ]] \
+  || { echo "REQUIRED_LABEL must be one of RUNNER_LABELS" >&2; exit 1; }
+
+JOB_VM_PREFIX="${RUNNER_NAME_PREFIX}-job-"
 LOG_DIR="${LOG_DIR:-$ROOT_DIR/logs}"
 mkdir -p "$LOG_DIR"
+chmod 700 "$LOG_DIR" 2>/dev/null || true
 
 log() { printf '%s [%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "${LOG_TAG:-runner}" "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
@@ -42,9 +57,10 @@ require_tools() {
   [[ "$(uname -m)" == "arm64" ]] || die "Apple Silicon host required"
   command -v tart >/dev/null || die "tart not found: run bin/setup-host.sh"
   command -v jq   >/dev/null || die "jq not found"
-  command -v gh   >/dev/null || [[ -n "${GITHUB_TOKEN:-}" ]] || die "need gh CLI or GITHUB_TOKEN"
+  command -v gh   >/dev/null || die "gh CLI not found"
 }
 
+# The token is handed only to the gh child process, never exported to other children.
 github_token() { if [[ -n "${GITHUB_TOKEN:-}" ]]; then echo "$GITHUB_TOKEN"; else gh auth token; fi; }
 
 # GitHub API call with a JSON body on stdin: gh_api METHOD PATH [jq-filter] < body
@@ -58,55 +74,88 @@ gh_get() {
   GH_TOKEN="$(github_token)" gh api "$1" --jq "${2:-.}"
 }
 
-# Runs in REPO we may serve:
-#   - triggered by someone in ALLOWED_ACTORS, or
-#   - fork `pull_request` runs, which GitHub only queues after a maintainer approved
-#     them (fork-PR policy "all_external_contributors"; see bin/protect-repos.sh).
-# Everything else (pull_request_target/issue_comment/... by others) is ignored.
-allowed_run_ids() {
-  local repo="$1" status
-  for status in queued in_progress; do
-    gh_get "/repos/$repo/actions/runs?status=$status&per_page=50" \
-      ".workflow_runs[] | (.triggering_actor.login // \"\") as \$who | select(
-         any(\"$ALLOWED_ACTORS\" | split(\" \")[]; . == \$who)
-         or (\"$ALLOW_APPROVED_FORK_PRS\" == \"true\" and .event == \"pull_request\"
-             and .head_repository.full_name != .repository.full_name)
-       ) | .id" || return 1
-  done
+# run_bounded SECONDS cmd...: run cmd, kill it if it takes longer. Returns cmd's status
+# (or 124 on timeout). macOS has no `timeout` binary.
+run_bounded() {
+  local secs="$1"; shift
+  "$@" & local pid=$!
+  ( sleep "$secs"; kill -TERM "$pid" 2>/dev/null; sleep 5; kill -KILL "$pid" 2>/dev/null ) >/dev/null 2>&1 &
+  local guard=$! rc=0
+  wait "$pid" || rc=$?
+  kill "$guard" 2>/dev/null || true
+  wait "$guard" 2>/dev/null || true
+  return "$rc"
 }
 
-# Number of queued jobs in REPO that this runner may take: the run is allowed (above)
-# and every `runs-on` label of the job is in RUNNER_LABELS (case-insensitive).
+is_allowed_actor() {
+  local a
+  for a in $ALLOWED_ACTORS; do [[ "$1" == "$a" ]] && return 0; done
+  return 1
+}
+
+# Fork-PR runs may be served only when "queued" provably means "approved by an
+# allowed actor": the repo holds every external contributor's run for approval, and
+# everyone with write access (who can approve, and whose own fork PRs skip approval)
+# is in ALLOWED_ACTORS. Anything unexpected means "no".
+fork_prs_verified() {
+  local repo="$1" policy writers w
+  [[ "$ALLOW_APPROVED_FORK_PRS" == "true" ]] || return 1
+  policy="$(gh_get "/repos/$repo/actions/permissions/fork-pr-contributor-approval" .approval_policy 2>/dev/null)" || return 1
+  [[ "$policy" == "all_external_contributors" ]] || return 1
+  writers="$(gh_get "/repos/$repo/collaborators?per_page=100&affiliation=all" \
+    '.[] | select(.permissions.push or .permissions.maintain or .permissions.admin) | .login' 2>/dev/null)" || return 1
+  [[ -n "$writers" ]] || return 1
+  for w in $writers; do is_allowed_actor "$w" || return 1; done
+  return 0
+}
+
+# Runs in REPO we may serve (FORK_OK=true|false from fork_prs_verified):
+#   - event is not one that runs privileged code on behalf of others
+#     (pull_request_target, workflow_run, issue_comment, ...), and
+#   - triggered by someone in ALLOWED_ACTORS, or a fork pull_request run when FORK_OK.
+SAFE_EVENTS='["push","pull_request","workflow_dispatch","schedule","merge_group","release","create","delete","repository_dispatch"]'
+allowed_run_ids() {
+  local repo="$1" fork_ok="$2" status
+  for status in queued in_progress; do
+    gh_get "/repos/$repo/actions/runs?status=$status&per_page=100" \
+      ".workflow_runs[] | (.triggering_actor.login // \"\") as \$who | select(
+         (.event as \$e | $SAFE_EVENTS | index(\$e)) != null
+         and ( any(\"$ALLOWED_ACTORS\" | split(\" \")[]; . == \$who)
+               or (\"$fork_ok\" == \"true\" and .event == \"pull_request\"
+                   and .head_repository.full_name != .repository.full_name) )
+       ) | .id" || return 1
+  done | sort -u
+}
+
+# Number of queued jobs in REPO that this runner may take: the run is allowed (above),
+# the job asks for REQUIRED_LABEL, and every `runs-on` label is in RUNNER_LABELS.
 queued_jobs() {
-  local repo="$1" run_ids id
-  run_ids="$(allowed_run_ids "$repo")" || return 1
+  local repo="$1" fork_ok="$2" run_ids id n total=0
+  run_ids="$(allowed_run_ids "$repo" "$fork_ok")" || return 1
   for id in $run_ids; do
-    gh_get "/repos/$repo/actions/runs/$id/jobs?filter=latest&per_page=100" \
-      "[.jobs[] | select(.status == \"queued\" and (.labels | length) > 0
-         and ((.labels | map(ascii_downcase)) - (\"$RUNNER_LABELS\" | ascii_downcase | split(\",\")) | length) == 0)] | length"
-  done | awk '{s+=$1} END {print s+0}'
+    n="$(gh_get "/repos/$repo/actions/runs/$id/jobs?filter=latest&per_page=100" \
+      "[.jobs[] | (.labels | map(ascii_downcase)) as \$l | select(.status == \"queued\"
+         and (\$l | index(\"$REQUIRED_LABEL\" | ascii_downcase)) != null
+         and (\$l - (\"$RUNNER_LABELS\" | ascii_downcase | split(\",\")) | length) == 0)] | length")" || return 1
+    total=$((total + n))
+  done
+  echo "$total"
 }
 
 vm_exists()  { tart list --format json | jq -e --arg n "$1" 'any(.[]; .Name == $n)' >/dev/null; }
 vm_running() { tart list --format json | jq -e --arg n "$1" 'any(.[]; .Name == $n and .State == "running")' >/dev/null; }
 
-# Wait until tart-guest-agent answers inside the VM.
+# Wait until tart-guest-agent answers inside the VM (each probe bounded to 20 s).
 wait_for_agent() {
   local vm="$1" deadline=$((SECONDS + BOOT_TIMEOUT))
-  until tart exec "$vm" /usr/bin/true >/dev/null 2>&1; do
+  until run_bounded 20 tart exec "$vm" /usr/bin/true >/dev/null 2>&1; do
     (( SECONDS < deadline )) || return 1
     vm_running "$vm" || return 1
     sleep 3
   done
 }
 
-net_args() {
-  case "$NET_MODE" in
-    nat)     ;;
-    softnet) echo "--net-softnet" ;;
-    *)       die "NET_MODE must be nat or softnet" ;;
-  esac
-}
+net_args() { [[ "$NET_MODE" == "softnet" ]] && echo "--net-softnet" || true; }
 
 # Common `tart run` flags: headless, no host clipboard/audio/USB, no shared dirs.
 TART_RUN_FLAGS=(--no-graphics --no-audio --no-clipboard --no-usb-accessories)
@@ -123,10 +172,23 @@ boot_vm() {
     TART_PID=$!
     sleep 5
     kill -0 "$TART_PID" 2>/dev/null && return 0
-    wait "$TART_PID" 2>/dev/null
+    wait "$TART_PID" 2>/dev/null || true
     log "tart run $vm failed (attempt $attempt): $(tail -1 "$logfile")"
     TART_PID=""
     sleep $((attempt * 5))
   done
   return 1
+}
+
+# Stop and delete a VM, verifying it is gone. Only names in our namespace.
+destroy_vm() {
+  local vm="$1" i
+  case "$vm" in "$RUNNER_NAME_PREFIX"-job-*|"$RUNNER_NAME_PREFIX"-smoke-*) ;; *) log "refusing to delete $vm"; return 1 ;; esac
+  for i in 1 2 3; do
+    vm_exists "$vm" || return 0
+    run_bounded 30 tart stop --timeout 10 "$vm" >/dev/null 2>&1 || true
+    run_bounded 60 tart delete "$vm" >/dev/null 2>&1 || true
+  done
+  vm_exists "$vm" && { log "could not delete VM $vm"; return 1; }
+  return 0
 }
