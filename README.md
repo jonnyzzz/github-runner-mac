@@ -90,9 +90,9 @@ Then install the app (see [Install](#install)) and open **Settings…** from its
 - **Repositories:** your GitHub repositories as checkboxes, or any `owner/name`.
 - **Allowed users:** whose runs may use this Mac.
 
-**Save** writes `~/Library/Application Support/Runner Octopus/settings.json`, requires
-approval for external contributors' PRs on the chosen repositories, and restarts the
-dispatcher once the running jobs are done. Then switch the repositories' macOS jobs to the
+**Save** writes `~/Library/Application Support/Runner Octopus/settings.json` and restarts
+the dispatcher once the running jobs are done; on start, it requires approval for external
+contributors' PRs on the chosen repositories. Then switch the repositories' macOS jobs to the
 labels above.
 
 No secrets live in this repository. The token needs admin rights on each repository:
@@ -104,7 +104,7 @@ classic `repo` scope, or fine-grained "Administration: write" plus "Actions: rea
 Only runs triggered by the allowed users run here. External PRs run only after you
 approve them. Four layers enforce this:
 
-1. **GitHub's approval gate.** Settings > Save (`bin/protect-repos.sh`) sets each
+1. **GitHub's approval gate.** Each time it starts, the dispatcher sets each
    repository's fork-PR policy to *Require approval for all external contributors*. Until approved, a run sits
    in `action_required` and is never queued.
 2. **The dispatcher** starts a VM only for a queued job that asks for `tart`, of a run that
@@ -242,7 +242,7 @@ For development, `bin/dev-vm.sh start` boots a persistent dev VM with Blood, and
 | Change repositories, users or VMs | Settings… (applied once running jobs finish) |
 | Update the golden image (new runner) | `bin/prepare-golden.sh` (`--rebuild` re-pulls the base image) |
 | Check the VM lifecycle | `bin/smoke-test.sh`, `bin/test-guard.sh` |
-| Check the repositories' approval policy | `bin/protect-repos.sh --check` |
+| Check the repositories' approval policy | The journal: the dispatcher sets it on start, and logs which repositories it verified ("Fork PRs served") |
 
 At most 2 macOS VMs can run on one Mac, and that includes a running dev VM, which the
 dispatcher counts.
@@ -271,7 +271,6 @@ dispatcher counts.
 | `bin/prepare-golden.sh`, `guest/refresh-guest.sh` | Build or refresh the golden VM (the guest part runs inside it) |
 | `guest/job-started-hook.sh` | The guard inside each job VM |
 | `bin/install-app.sh` | Install a built app into ~/Applications and start it |
-| `bin/protect-repos.sh` | Require approval for external contributors' PRs |
 | `bin/smoke-test.sh`, `bin/test-guard.sh` | VM lifecycle and guard tests (no GitHub) |
 | `bin/dev-vm.sh` | Persistent dev VM, used to build the app |
 | `docs/` | The README screenshots, from the *tray app* workflow |

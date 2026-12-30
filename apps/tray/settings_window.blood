@@ -177,20 +177,11 @@ pub fn on_settings(mut st: SettingsState, move msg: SettingsMsg, mut cmds: ui.Cm
 /// For the shell dispatcher (until it moves into this app): require approval for
 /// external PRs on the configured repositories, then restart the dispatcher once its
 /// running jobs are done. Runs detached; output goes to logs/settings.log.
+/// New settings apply from the next dispatcher: this one finishes its running jobs and
+/// exits (logs/drain), and the app starts the next, which also requires approval for
+/// external PRs on the chosen repositories.
 pub fn apply_settings() needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let root = root_dir()
-    if root.is_empty() { return }
-    // New settings apply from the next dispatcher: this one finishes its running jobs and
-    // exits (logs/drain), and the app starts the next.
-    let script = "cd \"$root\" && mkdir -p logs && bin/protect-repos.sh >>logs/journal.log 2>&1; touch logs/drain"
-    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
-    let child = std.sys.spawn_io(std.sys.argv_command(["/bin/bash", "-c", script]), opts) catch {
-        std.sys.IoError { .. } => return
-    }
-    match child.detach() {
-        .Ok(_) => ()
-        .Err(std.sys.IoDetachError { child: c, .. }) => c.abort()
-    }
+    if serve_pid() != 0 { touch("${logs_dir()}/drain") }
 }
 
 pub fn settings_main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost } {

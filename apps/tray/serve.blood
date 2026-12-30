@@ -300,6 +300,11 @@ fn run_loop(root: str, s: Settings, gh: Gh, parent: u32) -> u8 needs { std.sys.E
     for n in 1..3 { for f in ["state", "current", "url", "stop"] { remove_file("$logs/slot-$n.$f") } }
     remove_file("$logs/drain")
     remove_file("$logs/stop")
+    for r in s.repos {
+        let _ = require_fork_approval(gh, r) catch {
+            GhError { what } => journal("dispatcher", "[$r] Could not require approval for external PRs: $what (their PRs won't be served)")
+        }
+    }
 
     let fork_ok: Vec<bool> = []
     let slots: Vec<Slot> = []

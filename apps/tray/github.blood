@@ -55,6 +55,7 @@ priv fn request(gh: Gh, method: str, path: str, body: str) -> str needs { http.C
     let base = match method {
         "POST" => http.ClientRequest.post(url)
         "DELETE" => http.ClientRequest.delete(url)
+        "PUT" => http.ClientRequest.new(.Put, url)
         _ => http.ClientRequest.get(url)
     }
     let req = try {
@@ -72,6 +73,7 @@ priv fn request(gh: Gh, method: str, path: str, body: str) -> str needs { http.C
 
 pub fn gh_get(gh: Gh, path: str) -> str needs { http.Client } fails { GhError } { request(gh, "GET", path, "")? }
 pub fn gh_post(gh: Gh, path: str, body: str) -> str needs { http.Client } fails { GhError } { request(gh, "POST", path, body)? }
+pub fn gh_put(gh: Gh, path: str, body: str) -> str needs { http.Client } fails { GhError } { request(gh, "PUT", path, body)? }
 pub fn gh_delete(gh: Gh, path: str) needs { http.Client } fails { GhError } { let _ = request(gh, "DELETE", path, "")? }
 
 pub fn decode_or<T: std.Json>(text: str, what: str) -> T fails { GhError } {
@@ -161,6 +163,13 @@ pub fn fork_prs_verified(gh: Gh, repo: str, users: [str]) -> bool needs { http.C
         }
     } catch { GhError { .. } => false }
     ok
+}
+
+/// Makes GitHub hold every workflow run from an external contributor's PR until someone
+/// with write access approves it ("Require approval for all external contributors").
+/// Until then the run sits in `action_required` and never reaches this Mac.
+pub fn require_fork_approval(gh: Gh, repo: str) needs { http.Client } fails { GhError } {
+    let _ = gh_put(gh, "/repos/$repo/actions/permissions/fork-pr-contributor-approval", "{\"approval_policy\":\"all_external_contributors\"}")?
 }
 
 /// This host's offline runner registrations in REPO (left by a crash).
