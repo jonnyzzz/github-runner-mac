@@ -25,7 +25,10 @@ done
 iconutil -c icns "$iconset" -o "$APP/Contents/Resources/AppIcon.icns"
 rm -rf "$iconset"
 
-version="$(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood)"
+# APP_VERSION (the release tag, e.g. v0.2.0) overrides package.blood's version.
+version="${APP_VERSION:-$(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood)}"
+version="${version#v}"
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "build.sh: bad version '$version'" >&2; exit 1; }
 cat >"$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

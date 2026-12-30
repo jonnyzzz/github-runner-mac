@@ -7,7 +7,7 @@
 #   ctl.sh login on|off|status   start the tray app at login
 #   ctl.sh install-tray APP  install a built tray .app to ~/Applications, enable login, launch it
 #   ctl.sh menu              the tray menu, ready to render (see below)
-#   ctl.sh badge             short text next to the tray icon ("" idle, "1", "2", "off")
+#   ctl.sh badge             short text next to the tray icon ("" idle, "●" while a build runs, "off")
 #   ctl.sh do TAG            run the menu action with that tag
 #
 # Output formats (TAB-separated):
@@ -137,6 +137,8 @@ cmd_menu() {
   service="$(awk -F'\t' '$1 == "service" {print $2}' <<<"$status")"
   if [[ "$service" == on ]]; then printf 'title\tRunner: on, serving %s repos\n' "$(wc -w <<<"$GITHUB_REPOS" | tr -d ' ')"
   else printf 'title\tRunner: off\n'; fi
+  printf 'title\t%s × VM: %s CPU, %s GB RAM%s, net %s\n' "$RUNNER_COUNT" "$VM_CPU" \
+    $((VM_MEMORY_MB / 1024)) "${VM_DISK_GB:+, $VM_DISK_GB GB disk}" "$NET_MODE"
   while IFS=$'\t' read -r kind slot state repo job since; do
     [[ "$kind" == slot ]] || continue
     busy=$((busy + 1))
@@ -173,8 +175,8 @@ cmd_menu() {
 cmd_badge() {
   local status; status="$(cmd_status)"
   if ! grep -q $'^service\ton' <<<"$status"; then echo "off"; return; fi
-  local n; n="$(grep -c '^slot' <<<"$status" || true)"
-  if (( n > 0 )); then echo "$n"; else echo ""; fi
+  # A dot while any build is running; how many is in the menu.
+  if grep -q $'^slot\t[0-9]*\trunning\t' <<<"$status"; then echo "●"; else echo ""; fi
 }
 
 cmd_do() {

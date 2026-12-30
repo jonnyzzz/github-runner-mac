@@ -6,7 +6,8 @@
 # (max RUNNER_COUNT, and at most 2 macOS VMs on the host in total), it starts
 # bin/run-once.sh SLOT REPO FORK_OK: a fresh VM with a single-use runner for that repo.
 # Runners still waiting for their job count as "pending", so one queued job never gets
-# two VMs.
+# two VMs. A runner that just took its job stays "pending" for ASSIGN_GRACE seconds,
+# because the API keeps reporting that job as queued for a while after assignment.
 #
 # Written for macOS /bin/bash 3.2 (no associative arrays).
 source "$(dirname "$0")/../lib/common.sh"
@@ -31,6 +32,8 @@ REPOS=($GITHUB_REPOS)
 REPO_FORK_OK=()   # index = position in REPOS
 SLOT_PID=()       # index = slot number
 SLOT_REPO=()
+SLOT_ASSIGNED=()  # index = slot number; $SECONDS when its runner was first seen running a job
+ASSIGN_GRACE=60
 
 # Job VMs left behind by a crash, reboot or forced kill. Only our namespace is touched.
 sweep_vms() {
@@ -85,17 +88,31 @@ reap() {
     if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
       rc=0; wait "$pid" 2>/dev/null || rc=$?
       log "Slot $i (${SLOT_REPO[$i]:-}) finished, rc=$rc"
-      SLOT_PID[$i]=""; SLOT_REPO[$i]=""
+      SLOT_PID[$i]=""; SLOT_REPO[$i]=""; SLOT_ASSIGNED[$i]=""
     fi
   done
 }
 
-# Slots for REPO whose runner has not been assigned a job yet.
+# Records when each slot's runner took its job. Runs in the main shell (pending_for
+# runs in a subshell, so it can only read SLOT_ASSIGNED).
+note_assignments() {
+  local i
+  for i in $(seq 1 "$RUNNER_COUNT"); do
+    [[ -n "${SLOT_PID[$i]:-}" && -z "${SLOT_ASSIGNED[$i]:-}" ]] || continue
+    grep -q 'Running job' "$LOG_DIR/slot-$i.current" 2>/dev/null && SLOT_ASSIGNED[$i]=$SECONDS
+  done
+  return 0
+}
+
+# Slots for REPO whose runner has no job yet, or took it less than ASSIGN_GRACE seconds
+# ago (so its job may still be listed as queued).
 pending_for() {
   local repo="$1" i n=0
   for i in $(seq 1 "$RUNNER_COUNT"); do
     [[ -n "${SLOT_PID[$i]:-}" && "${SLOT_REPO[$i]:-}" == "$repo" ]] || continue
-    grep -q 'Running job' "$LOG_DIR/slot-$i.current" 2>/dev/null || n=$((n + 1))
+    if [[ -z "${SLOT_ASSIGNED[$i]:-}" ]] || (( SECONDS - SLOT_ASSIGNED[$i] < ASSIGN_GRACE )); then
+      n=$((n + 1))
+    fi
   done
   echo "$n"
 }
@@ -128,6 +145,7 @@ last_maintenance=$SECONDS
 log "Serving: ${REPOS[*]} | actors: $ALLOWED_ACTORS | label: $REQUIRED_LABEL | slots: $RUNNER_COUNT | net: $NET_MODE"
 while true; do
   reap
+  note_assignments
   if (( SECONDS - last_maintenance > 600 )); then
     refresh_fork_gate
     sweep_runners
@@ -141,7 +159,7 @@ while true; do
       while (( need > 0 )) && slot="$(free_slot)"; do
         log "[$repo] $queued queued job(s) for us -> slot $slot"
         "$ROOT_DIR/bin/run-once.sh" "$slot" "$repo" "$fork_ok" &
-        SLOT_PID[$slot]=$!; SLOT_REPO[$slot]="$repo"
+        SLOT_PID[$slot]=$!; SLOT_REPO[$slot]="$repo"; SLOT_ASSIGNED[$slot]=""
         need=$((need - 1))
       done
       free_slot >/dev/null || break

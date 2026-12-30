@@ -1,10 +1,17 @@
 # Builds and UI-tests the Runner Octopus tray app (apps/tray, written in Blood) in a fresh
-# VM on this repository's own runner, and uploads the app bundle and a screenshot.
+# VM on this repository's own runner, and uploads the app bundle and screenshots
+# (screenshot/menu.png is the README's docs/runner-octopus.png). release.yml calls it.
 name: tray app
 on:
   push:
     paths: ["apps/tray/**", "bin/ctl.sh", ".github/workflows/tray.yml"]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      version:
+        description: App version (x.y.z); empty means package.blood's
+        type: string
+        default: ""
 permissions:
   contents: read
 jobs:
@@ -24,6 +31,8 @@ jobs:
           sh /tmp/blood-install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Build Runner Octopus.app
+        env:
+          APP_VERSION: ${{ inputs.version }}
         run: apps/tray/build.sh
       - name: UI test (menu opens and renders ctl.sh's menu)
         run: |
@@ -35,6 +44,17 @@ jobs:
           sleep 8
           pgrep -x runner-octopus
           screencapture -x /tmp/screen.png
+          pkill -x runner-octopus
+      - name: README screenshot (service on, a build running, recent builds)
+        run: |
+          printf 'GITHUB_REPOS="jonnyzzz/github-runner-mac jonnyzzz/redvig jonnyzzz/ratchet-ide jonnyzzz/jo-keyring"\nALLOWED_ACTORS=nobody\nVM_DISK_GB=120\nNET_MODE=softnet\n' > config.env
+          apps/tray/demo/seed.sh "$PWD"
+          bin/ctl.sh menu
+          [ "$(bin/ctl.sh badge)" = "●" ]
+          open --env GITHUB_RUNNER_MAC_ROOT="$PWD" --env RUNNER_OCTOPUS_OPEN_MENU=1 "apps/tray/build/Runner Octopus.app"
+          sleep 8
+          screencapture -x /tmp/screen-demo.png
+          screencapture -x -R 384,0,640,384 /tmp/menu.png
           pkill -x runner-octopus
       - name: Package
         run: |
@@ -52,6 +72,9 @@ jobs:
         if: always()
         with:
           name: screenshot
-          path: /tmp/screen.png
+          path: |
+            /tmp/screen.png
+            /tmp/screen-demo.png
+            /tmp/menu.png
           if-no-files-found: ignore
           retention-days: 7
