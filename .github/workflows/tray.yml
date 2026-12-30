@@ -43,7 +43,6 @@ jobs:
           open --env GITHUB_RUNNER_MAC_ROOT="$PWD" --env RUNNER_OCTOPUS_OPEN_MENU=1 "apps/tray/build/Runner Octopus.app"
           sleep 8
           pgrep -x runner-octopus
-          screencapture -x /tmp/screen.png
           pkill -x runner-octopus
       - name: README screenshot (service on, a build running, recent builds)
         run: |
@@ -54,11 +53,13 @@ jobs:
           [ "$(bin/ctl.sh badge)" = gi ]
           open --env GITHUB_RUNNER_MAC_ROOT="$PWD" --env RUNNER_OCTOPUS_OPEN_MENU=1 "apps/tray/build/Runner Octopus.app"
           sleep 8
-          screencapture -x /tmp/screen-demo.png
-          # Crop to the app's own windows (icon + open menu), nothing else on screen.
+          # Crop to the app's own windows (icon + open menu). This must be the VM's first
+          # screen capture: macOS asks for screen-recording consent after the first one,
+          # and that dialog would show up in later captures.
           rect="$(swift apps/tray/demo/window-bounds.swift "$(pgrep -x runner-octopus)")"
           echo "menu bounds: $rect"
           screencapture -x -R "$rect" /tmp/menu.png
+          screencapture -x /tmp/screen-demo.png
           pkill -x runner-octopus
       - name: Package
         run: |
@@ -77,7 +78,6 @@ jobs:
         with:
           name: screenshot
           path: |
-            /tmp/screen.png
             /tmp/screen-demo.png
             /tmp/menu.png
           if-no-files-found: ignore

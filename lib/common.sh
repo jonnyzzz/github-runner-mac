@@ -36,7 +36,7 @@ source "$CONFIG_FILE"
 # Hard limit for one job VM, from boot to teardown.
 : "${JOB_TIMEOUT:=14400}"
 : "${ALLOW_APPROVED_FORK_PRS:=true}"
-: "${NET_MODE:=nat}"
+: "${NET_MODE:=softnet}"
 : "${GUEST_RUNNER_DIR:=/Users/admin/actions-runner}"
 : "${BOOT_TIMEOUT:=300}"
 

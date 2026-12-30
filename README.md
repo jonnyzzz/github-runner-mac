@@ -11,6 +11,10 @@ blood-octopus menu bar app to watch and control them.
   what the runner is doing and the recent builds, and turns the runner and its
   start-at-login on and off.
 
+<p align="center">
+  <img src="docs/runner-octopus.png" width="451" alt="Runner Octopus: the menu bar octopus with a half-green, half-gray dot, and its menu: runner on, 2 VMs, a redvig build running for 12 minutes, Stop runner, Start at login, Open logs folder, and the recent builds">
+</p>
+
 ```
         GitHub (GITHUB_REPOS)                                 this Mac (host)
   ┌──────────────────────────────────┐  poll queued jobs  ┌────────────────────────────────────────┐
@@ -57,6 +61,8 @@ differences*).
 ```bash
 cp config.env.example config.env     # GITHUB_REPOS, ALLOWED_ACTORS, RUNNER_COUNT …
 bin/setup-host.sh                    # installs tart, pulls the image (~40 GB), builds the golden VM
+# once (and after each softnet upgrade): softnet keeps VMs off your LAN/Tailscale
+sudo chown root "$(readlink -f "$(command -v softnet)")" && sudo chmod u+s "$(readlink -f "$(command -v softnet)")"
 bin/smoke-test.sh                    # clone → boot → checks inside the guest → delete (no GitHub)
 bin/test-guard.sh                    # the in-VM guard allows/denies correctly, denial powers off
 bin/protect-repos.sh                 # require approval for every external contributor's PR
@@ -114,7 +120,7 @@ The design was audited by Codex (OpenAI). Its findings were fixed in `32e218e` a
 `ffdd4b8`, among them a hook that had been installed empty. `bin/test-guard.sh` now
 covers the guard.
 
-**Network: use softnet.** With the default `NET_MODE=nat`, a job VM can reach whatever the
+**Network: softnet (the default).** With `NET_MODE=nat`, a job VM can reach whatever the
 host can: services on the host (`192.168.64.1`), your LAN, and your **Tailscale/VPN
 networks** (verified: the tailnet's DNS `100.100.100.100` answers from a job VM). The VM also
 inherits the host's DNS search domain. `NET_MODE=softnet` limits VMs to the internet. It
@@ -127,16 +133,29 @@ sudo chown root "$(readlink -f "$(command -v softnet)")"
 sudo chmod u+s  "$(readlink -f "$(command -v softnet)")"
 ```
 
-In softnet mode, the dispatcher refuses to start without it.
+In softnet mode, the dispatcher and `bin/smoke-test.sh` refuse to start without it, and
+the smoke test fails if a VM can reach the host or Tailscale. On this Mac, a job VM
+reaches the internet but not `192.168.64.1` or `100.100.100.100`.
 
 ## Runner Octopus (menu bar app)
 
 <img src="apps/tray/icon/octopus.svg" width="48" align="left" alt="blood octopus">
 
-A blood-red octopus in the menu bar. Next to it, the number of busy VMs, or `off`. Its
-menu shows the runner's state and each running job. It also lists the last builds,
-which open the run on GitHub when you click them. From the menu you can **start and
-stop the runner** and turn **Start at login** on and off (on by default).
+A blood-red octopus in the menu bar, with a status dot in its corner. The dot has one
+half per runner, or is whole with `RUNNER_COUNT=1`:
+
+| Dot segment | Meaning |
+|---|---|
+| green | that runner is building |
+| gray | idle |
+| red | idle, and the last build failed |
+| hollow ring (whole dot) | the runner service is off |
+
+The menu shows the runner's state, the VM count and size (`RUNNER_COUNT`, `VM_CPU`,
+`VM_MEMORY_MB`, `VM_DISK_GB`, `NET_MODE` in `config.env`) and each running job. It also
+lists the last builds, which open the run on GitHub when you click them. From the menu
+you can **start and stop the runner** and turn **Start at login** on and off (on by
+default).
 
 The app is written in Blood and calls AppKit through the Objective-C runtime
 (`apps/tray/main.blood`). It holds no logic. Each time the menu opens, it renders what
@@ -151,15 +170,22 @@ bin/ctl.sh login on|off|status
 ```
 
 **Build and install.** The app is built only in a VM: the *tray app* workflow builds it
-on this repository's own runner, opens its menu in the VM as a UI test, and uploads the
-app, its SHA-256 and a screenshot. To install the newest build:
+on this repository's own runner and opens its menu in the VM as a UI test. It also
+seeds a demo state (`apps/tray/demo/`) and takes the screenshot above, cropped to the
+app's own windows. To install the latest release:
 
 ```bash
-gh run download -R jonnyzzz/github-runner-mac -n runner-octopus -D /tmp/ro
-(cd /tmp/ro && shasum -a 256 -c runner-octopus.zip.sha256)
-ditto -x -k /tmp/ro/runner-octopus.zip /tmp/ro
-bin/ctl.sh install-tray "/tmp/ro/Runner Octopus.app"   # → ~/Applications, starts at login
+mkdir -p /tmp/ro && cd /tmp/ro
+curl -fsSLO https://github.com/jonnyzzz/github-runner-mac/releases/latest/download/runner-octopus.zip
+curl -fsSLO https://github.com/jonnyzzz/github-runner-mac/releases/latest/download/runner-octopus.zip.sha256
+shasum -a 256 -c runner-octopus.zip.sha256 && ditto -x -k runner-octopus.zip /tmp/ro
+cd - && bin/ctl.sh install-tray "/tmp/ro/Runner Octopus.app"   # → ~/Applications, starts at login
 ```
+
+**Releases.** Push a tag `vX.Y.Z`. The *release* workflow builds and UI-tests the app on
+this repository's own runner (a fresh VM, through the *tray app* workflow). A second
+job, also in a fresh VM and the only one with write access, verifies the zip's SHA-256
+and publishes the zip, its checksum and the menu screenshot as a GitHub release.
 
 For local development, `bin/dev-vm.sh start` boots a persistent dev VM with Blood
 installed and the repository shared read-only. `bin/dev-vm.sh run 'apps/tray/build.sh'`
@@ -206,8 +232,9 @@ dispatcher counts.
 | `bin/protect-repos.sh` | Require approval for external contributors' PRs |
 | `bin/smoke-test.sh`, `bin/test-guard.sh` | VM lifecycle and guard tests (no GitHub) |
 | `bin/dev-vm.sh` | Persistent dev VM, used to build the tray app |
-| `apps/tray/` | Runner Octopus (Blood) and its icon |
-| `.github/workflows/` | Self-test of the runner; build and UI test of the tray app |
+| `apps/tray/` | Runner Octopus (Blood), its icon, and `demo/` (screenshot state, VM only) |
+| `docs/` | The README screenshot, from the *tray app* workflow |
+| `.github/workflows/` | `selftest.yml` (the runner), `tray.yml` (build + UI test of the app), `release.yml` |
 
 Built with [Tart](https://github.com/openai/tart) (FSL-1.1-ALv2: internal use is fine) and
 [Cirrus Labs' macOS images](https://github.com/cirruslabs/macos-image-templates).
