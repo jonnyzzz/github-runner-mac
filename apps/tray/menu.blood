@@ -51,6 +51,8 @@ pub struct MenuView {
     /// Newest first.
     pub builds: Vec<Build>
     pub image: ImageView
+    /// Repositories whose MACOS_RUNNER points here (serve.blood, logs/routed).
+    pub routed: u64 = 0
     pub now: i64
 }
 
@@ -101,6 +103,9 @@ pub fn menu_from(v: MenuView, when: |i64| -> str) -> Vec<MenuEntry> {
     else { m.push(.Title { text: "Runner off" }) }
     if !v.error.is_empty() && !v.on { m.push(.Title { text: "⚠️ ${cut(v.error, 200)}" }) }
     if v.draining && v.on { m.push(.Title { text: "Finishing running jobs; no new ones start" }) }
+    if v.routed > 0 && v.on && !v.draining {
+        m.push(.Title { text: "macOS jobs of ${v.routed} ${if v.routed == 1 { "repository" } else { "repositories" }} come here ($ROUTE_VARIABLE)" })
+    }
     if !v.slots.is_empty() || v.on { m.push(.Sep) }
     for sl in v.slots {
         let repo = short_repo(sl.repo)
@@ -219,6 +224,7 @@ pub fn menu_view() -> MenuView needs { std.sys.Env, std.sys.Fs, std.sys.Process,
         slots: read_slots(logs),
         builds: read_builds(logs, 12),
         image: image_view(logs),
+        routed: routed_repos(logs).len(),
         now: now_secs(),
     }
 }
@@ -253,10 +259,11 @@ test "menu: a running build links to its job; recent builds in a submenu" {
         slots: [SlotLine { repo: "a/r1", state: "running", job: "build", since: 100, url: "https://github.com/a/r1/actions/runs/1/job/2" }],
         builds: [Build { started: 0, finished: 65, repo: "a/r2", result: "Failed", url: "https://github.com/a/r2/actions/runs/3", workflow: "CI", job: "test" }],
         image: ImageView { busy: "", since: 0, ok: true, result: "Check of a fresh VM passed", at: 7 },
+        routed: 2,
         now: 3825,
     }
     let text = menu_text(menu_from(v, { t => "T$t" }))
-    assert text.starts_with("title\tRunner on · 2 repositories · 2 VMs\nsep\nlink\t▶ r1")
+    assert text.starts_with("title\tRunner on · 2 repositories · 2 VMs\ntitle\tmacOS jobs of 2 repositories come here (MACOS_RUNNER)\nsep\nlink\t▶ r1")
     assert text.contains("link\t▶ r1 · build · 1h 02m\thttps://github.com/a/r1/actions/runs/1/job/2\n")
     assert text.contains("submenu\tRecent builds\nlink\t❌ T65  r2 · CI / test · 1m 05s\thttps://github.com/a/r2/actions/runs/3\nend\n")
     assert text.contains("action\t1\tStop runner…\n")

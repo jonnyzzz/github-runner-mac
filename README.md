@@ -46,6 +46,28 @@ VM, which is deleted when the job ends.
 
 ## Use it from a workflow
 
+The usual way: let the job fall back to GitHub's Macs whenever this Mac is off.
+
+```yaml
+jobs:
+  build:
+    runs-on: ${{ fromJSON(vars.MACOS_RUNNER || '"macos-15"') }}
+    steps:
+      - run: sw_vers
+```
+
+While the runner is on, the app sets the repository variable `MACOS_RUNNER` to
+`["self-hosted","macOS","ARM64","tart"]` in every repository it serves, so their macOS jobs
+come here. When you stop the runner or quit the app, it removes the variable again, and new
+jobs go to GitHub's `macos-15`. It never changes a `MACOS_RUNNER` that someone else set.
+Jobs that were already queued for this Mac when it stopped wait for it to come back.
+
+Why the one line in the workflow is needed: GitHub always gives a job that asks for one of
+its own labels, such as `macos-15`, to its own Macs, even when a self-hosted runner with that
+label is online and idle (tested on run 52937834819).
+
+To always use this Mac, name its labels:
+
 ```yaml
 jobs:
   build:
@@ -105,7 +127,7 @@ labels above.
 
 No secrets live in this repository. The token needs admin rights on each repository:
 classic `repo` scope, or fine-grained "Administration: write" plus "Actions: read" and
-"Commit statuses: write".
+"Commit statuses: write" and "Variables: write".
 
 ## Who can use the runner
 
@@ -141,6 +163,7 @@ Approve an external PR in its *Checks* tab or on the run page ("Approve and run"
 | Job code on the host | Never, and it can't: the Actions runner exists only in the VM image. The host runs only the app and `tart`; the scripts in `guest/` are piped into VMs and run there. Even the app is built and UI-tested in VMs. |
 | Leftovers between jobs | Each job gets a fresh APFS clone of the golden VM, deleted afterwards. The VM namespace (`ghr-job-*`) is swept on start. |
 | Runner credentials | Single-use JIT config. It reaches the guest over stdin and goes into `ACTIONS_RUNNER_INPUT_JITCONFIG` (not argv). Leftover registrations are deleted, including offline ones after a crash. |
+| Repository variables | The app writes only `MACOS_RUNNER`, only in the repositories chosen in Settings, and removes only a value it set itself. |
 | Host token | gh's, read at runtime. Used by the dispatcher (Blood's HTTP client, TLS by AWS-LC) and `gh`. Never passed to a VM, never logged. `logs/` is `chmod 700`. |
 | Jobs lost mid-way | *Stop now* stops the runner inside the VM first, so GitHub shows the job as cancelled at once. If a VM dies outright, no runner is left to report, so the dispatcher cancels the workflow run and posts a commit status saying why (GitHub itself frees that job only after its own timeout). |
 | macOS permissions | None beyond a login item: no LaunchAgent, no background item, no Keychain or screen access of its own. |

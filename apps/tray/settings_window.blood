@@ -2,7 +2,7 @@
 /// drawn with pkg/ui. It edits `Settings` (settings.blood) and saves them on Save.
 namespace tray
 
-pub enum SettingsMsg { Count(u64), Cpu(u64), Memory(u64), Disk(u64), Network(u64), Repo(u64), Users(str), NewRepo(str), AddRepo, Save, Cancel }
+pub enum SettingsMsg { Count(u64), Cpu(u64), Memory(u64), Disk(u64), Network(u64), Repo(u64), Users(str), NewRepo(str), AddRepo, Save, Cancel, Poll }
 
 pub struct SettingsState {
     pub s: Settings
@@ -13,6 +13,10 @@ pub struct SettingsState {
     pub host_cpus: u64
     pub host_gb: u64
     pub note: str
+    /// Follows System Settings > Appearance (checked every second).
+    pub dark: bool = true
+    /// Your repositories are being listed in the background.
+    pub loading: bool = false
 }
 
 priv const NETWORK_LABELS: [str; 2] = ["Internet only (softnet)", "Host, LAN, VPN too (NAT)"]
@@ -40,27 +44,47 @@ pub fn command_output(argv: Vec<str>) -> str needs { std.sys.Process } {
     out.stdout.trim()
 }
 
-/// Your repositories on GitHub, most recently pushed first, without archived ones.
-pub fn my_repos() -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
-    let text = command_output([gh_path(), "api", "--paginate", "/user/repos?affiliation=owner&sort=pushed&per_page=100",
-        "--jq", ".[] | select(.archived | not) | .full_name"])
+/// Your repositories on GitHub (most recently pushed first, not archived), as last listed.
+/// Listing them takes seconds, so the window starts with this list and
+/// `list_my_repos` refreshes it in the background.
+priv fn repos_cache() -> str needs { std.sys.Env } { "${settings_dir()}/my-repos.txt" }
+
+pub fn cached_repos() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     let out: Vec<str> = []
-    for l in text.lines() { if !l.trim().is_empty() { out.push(l.trim()) } }
+    for l in read_or_empty(repos_cache()).lines() { if l.trim().contains("/") { out.push(l.trim()) } }
     out
+}
+
+/// Lists your repositories with gh in the background, into the cache; `.done` appears
+/// next to it when gh has finished, whether it worked or not.
+pub fn list_my_repos() needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cache = repos_cache()
+    let _ = std.sys.Fs.make_dir_all(settings_dir()) catch { std.sys.IoError { .. } => () }
+    remove_file("$cache.done")
+    let script = "{ \"$1\" api --paginate '/user/repos?affiliation=owner&sort=pushed&per_page=100' --jq '.[] | select(.archived | not) | .full_name' >\"$2.tmp\" && mv \"$2.tmp\" \"$2\"; touch \"$2.done\"; } </dev/null >/dev/null 2>&1 &"
+    let _ = command_output(["/bin/bash", "-c", script, "_", gh_path(), cache])
+}
+
+/// Dark mode is on in System Settings > Appearance (also when set by Auto).
+pub fn system_dark() -> bool needs { std.sys.Process } {
+    command_output(["/usr/bin/defaults", "read", "-g", "AppleInterfaceStyle"]) == "Dark"
+}
+
+priv fn add_repos(mut st: SettingsState, mine: [str]) {
+    for r in mine { if !st.repos.contains(r) { st.repos.push(r.clone()) } }
 }
 
 pub fn settings_state() -> SettingsState needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let s = load_settings()
     let repos: Vec<str> = []
     for r in s.repos { repos.push(r.clone()) }
-    let mine = my_repos()
-    for r in mine { if !repos.contains(r) { repos.push(r.clone()) } }
-    // Without gh, the chosen repositories are still listed; say why only when none is.
-    let note = if mine.is_empty() && s.repos.is_empty() { "Could not list your GitHub repositories (is gh logged in?). Add them by name above." } else { "" }
     let cpus = std.num.parse_u64(command_output(["/usr/sbin/sysctl", "-n", "hw.ncpu"])) ?? 0
     let mem = std.num.parse_u64(command_output(["/usr/sbin/sysctl", "-n", "hw.memsize"])) ?? 0
     let users = std.text.join(s.allowed_users, ", ")
-    SettingsState { s: move s, repos: move repos, users: move users, new_repo: "", host_cpus: cpus, host_gb: mem / 1073741824, note: note.clone() }
+    let st = SettingsState { s: move s, repos: move repos, users: move users, new_repo: "", host_cpus: cpus, host_gb: mem / 1073741824, note: "", dark: system_dark(), loading: true }
+    add_repos(mut st, cached_repos())
+    list_my_repos()
+    st
 }
 
 priv fn split_words(s: str) -> Vec<str> {
@@ -80,7 +104,7 @@ pub fn usage_line(st: SettingsState) -> str {
 }
 
 pub fn draw_settings(st: SettingsState, mut v: ui.View<SettingsMsg>) {
-    let t = ui.Theme.dark()
+    let t = if st.dark { ui.Theme.dark() } else { ui.Theme.light() }
     let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(20.0) })
     let title = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD) })
     let heading = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) })
@@ -95,45 +119,46 @@ pub fn draw_settings(st: SettingsState, mut v: ui.View<SettingsMsg>) {
             v.text("vms-h", "Virtual machines (every VM gets the same)", heading)
             v.row("count", ui.Box { gap: 12.0, align: .Center }) { mut v =>
                 v.text_box("count-l", "VMs at a time", .Fixed(150.0), .Hug, ui.StyleId.none())
-                ui.kit.segments(mut v, "count-s", ["1", "2"], st.s.vm_count - 1, 160.0, .Dark) { i => SettingsMsg.Count(i) }
+                ui.kit.segments(mut v, "count-s", ["1", "2"], st.s.vm_count - 1, 160.0, if st.dark { .Dark } else { .Light }) { i => SettingsMsg.Count(i) }
             }
             v.row("cpu", ui.Box { gap: 12.0, align: .Center }) { mut v =>
                 v.text_box("cpu-l", "CPU cores per VM", .Fixed(150.0), .Hug, ui.StyleId.none())
-                ui.kit.segments(mut v, "cpu-s", cpu_labels, choice_index(VM_CPU_CHOICES, st.s.vm_cpu), 320.0, .Dark) { i => SettingsMsg.Cpu(i) }
+                ui.kit.segments(mut v, "cpu-s", cpu_labels, choice_index(VM_CPU_CHOICES, st.s.vm_cpu), 320.0, if st.dark { .Dark } else { .Light }) { i => SettingsMsg.Cpu(i) }
             }
             v.row("mem", ui.Box { gap: 12.0, align: .Center }) { mut v =>
                 v.text_box("mem-l", "Memory per VM", .Fixed(150.0), .Hug, ui.StyleId.none())
-                ui.kit.segments(mut v, "mem-s", mem_labels, choice_index(VM_MEMORY_CHOICES, st.s.vm_memory_gb), 320.0, .Dark) { i => SettingsMsg.Memory(i) }
+                ui.kit.segments(mut v, "mem-s", mem_labels, choice_index(VM_MEMORY_CHOICES, st.s.vm_memory_gb), 320.0, if st.dark { .Dark } else { .Light }) { i => SettingsMsg.Memory(i) }
             }
             v.row("disk", ui.Box { gap: 12.0, align: .Center }) { mut v =>
                 v.text_box("disk-l", "Disk per VM", .Fixed(150.0), .Hug, ui.StyleId.none())
-                ui.kit.segments(mut v, "disk-s", disk_labels, choice_index(VM_DISK_CHOICES, st.s.vm_disk_gb), 240.0, .Dark) { i => SettingsMsg.Disk(i) }
+                ui.kit.segments(mut v, "disk-s", disk_labels, choice_index(VM_DISK_CHOICES, st.s.vm_disk_gb), 240.0, if st.dark { .Dark } else { .Light }) { i => SettingsMsg.Disk(i) }
             }
             v.row("net", ui.Box { gap: 12.0, align: .Center }) { mut v =>
                 v.text_box("net-l", "Network", .Fixed(150.0), .Hug, ui.StyleId.none())
-                ui.kit.segments(mut v, "net-s", NETWORK_LABELS, if st.s.network == "nat" { 1 } else { 0 }, 380.0, .Dark) { i => SettingsMsg.Network(i) }
+                ui.kit.segments(mut v, "net-s", NETWORK_LABELS, if st.s.network == "nat" { 1 } else { 0 }, 380.0, if st.dark { .Dark } else { .Light }) { i => SettingsMsg.Network(i) }
             }
             v.text("usage", usage_line(st), muted)
         }
         v.col("repos", ui.Box { gap: 8.0, style: card, h: .Fill }) { mut v =>
             v.text("repos-h", "Repositories this runner serves", heading)
+            if st.loading { v.text("repos-loading", "Listing your repositories on GitHub…", muted) }
             v.scroll("repo-list", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
                 for i in 0..st.repos.len() {
                     let on = st.s.repos.contains(st.repos[i])
-                    ui.kit.checkbox(mut v, "repo-${i}", st.repos[i], if on { .Checked } else { .Unchecked }, SettingsMsg.Repo(i), .Dark)
+                    ui.kit.checkbox(mut v, "repo-${i}", st.repos[i], if on { .Checked } else { .Unchecked }, SettingsMsg.Repo(i), if st.dark { .Dark } else { .Light })
                 }
             }
             v.row("add", ui.Box { gap: 8.0, align: .End }) { mut v =>
                 v.field("new-repo", "Add owner/name", st.new_repo, ui.FieldSpec {}) { move t => SettingsMsg.NewRepo(move t) }
-                ui.kit.button(mut v, "add-b", "Add", ui.kit.ButtonStyle {}, .Dark, SettingsMsg.AddRepo)
+                ui.kit.button(mut v, "add-b", "Add", ui.kit.ButtonStyle {}, if st.dark { .Dark } else { .Light }, SettingsMsg.AddRepo)
             }
         }
         v.text("users-h", "GitHub users whose runs may use this Mac (comma-separated)", heading)
         v.field("users", "GitHub logins", st.users, ui.FieldSpec {}) { move t => SettingsMsg.Users(move t) }
         if !st.note.is_empty() { v.text("note", st.note, muted) }
         v.row("buttons", ui.Box { gap: 10.0, justify: .End }) { mut v =>
-            ui.kit.button(mut v, "cancel", "Cancel", ui.kit.ButtonStyle {}, .Dark, SettingsMsg.Cancel)
-            ui.kit.button(mut v, "save", "Save", ui.kit.ButtonStyle { kind: .Primary }, .Dark, SettingsMsg.Save)
+            ui.kit.button(mut v, "cancel", "Cancel", ui.kit.ButtonStyle {}, if st.dark { .Dark } else { .Light }, SettingsMsg.Cancel)
+            ui.kit.button(mut v, "save", "Save", ui.kit.ButtonStyle { kind: .Primary }, if st.dark { .Dark } else { .Light }, SettingsMsg.Save)
         }
     }
 }
@@ -171,6 +196,16 @@ pub fn on_settings(mut st: SettingsState, move msg: SettingsMsg, mut cmds: ui.Cm
             }
         }
         .Cancel => cmds.quit()
+        .Poll => {
+            st.dark = system_dark()
+            if st.loading && file_exists("${repos_cache()}.done") {
+                st.loading = false
+                let mine = cached_repos()
+                add_repos(mut st, mine)
+                // Without gh, the chosen repositories are still listed; say why only when none is.
+                if mine.is_empty() && st.s.repos.is_empty() { st.note = "Could not list your GitHub repositories (is gh logged in?). Add them by name above." }
+            }
+        }
     }
 }
 
@@ -184,10 +219,63 @@ pub fn apply_settings() needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if serve_pid() != 0 { touch("${logs_dir()}/drain") }
 }
 
+/// ui.app.run's loop, plus a window theme that follows the system and a one-second Poll
+/// (appearance, and the repository list arriving).
 pub fn settings_main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost } {
     let st = settings_state()
-    ui.app.run("Runner Octopus Settings", 640.0, 860.0, move st, draw_settings,
-        { mut s, move m, mut c => on_settings(mut s, move m, mut c) })
+    let r = ui.app.Runner.open<ui.app.Main, SettingsMsg>()
+    defer r.close()
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        let spec = ui.app.WindowSpec.standard(640.0, 860.0)
+        spec.theme = if st.dark { .Dark } else { .Light }
+        r.sh.window_with(ui.app.MAIN, "Runner Octopus Settings", spec)
+        r.sh.every("poll", std.time.seconds(1), SettingsMsg.Poll)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
+            opened = true
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() { clean = true; return 0u8 }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw_settings(st, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    on_settings(mut st, move msg, mut sink)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { .. } => {
+                    pump = .Done
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
 }
 
 test "usage warns when the VMs take too much" {

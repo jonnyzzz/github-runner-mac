@@ -23,6 +23,9 @@ printf '2026-12-30 20:21:42Z: Listening for Jobs\n2026-12-30 20:21:44Z: Running 
 # The job's page, as the dispatcher records it once GitHub shows our runner on the job.
 echo "https://github.com/jonnyzzz/redvig/actions/runs/52837600913/job/163576542101" >"$logs/slot-1.url"
 
+# The served repositories send their macOS jobs here (MACOS_RUNNER).
+printf 'jonnyzzz/github-runner-mac\njonnyzzz/redvig\njonnyzzz/ratchet-ide\njonnyzzz/jo-keyring\n' >"$logs/routed"
+
 # "Runner on": a stand-in process named like the dispatcher, in its pid file.
 rm -f "$logs/serve.error"
 (exec -a "runner-octopus --serve" /bin/sleep 3600) </dev/null >/dev/null 2>&1 &

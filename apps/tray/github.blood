@@ -56,6 +56,7 @@ priv fn request(gh: Gh, method: str, path: str, body: str) -> str needs { http.C
         "POST" => http.ClientRequest.post(url)
         "DELETE" => http.ClientRequest.delete(url)
         "PUT" => http.ClientRequest.new(.Put, url)
+        "PATCH" => http.ClientRequest.new(.Patch, url)
         _ => http.ClientRequest.get(url)
     }
     let req = try {
@@ -74,6 +75,7 @@ priv fn request(gh: Gh, method: str, path: str, body: str) -> str needs { http.C
 pub fn gh_get(gh: Gh, path: str) -> str needs { http.Client } fails { GhError } { request(gh, "GET", path, "")? }
 pub fn gh_post(gh: Gh, path: str, body: str) -> str needs { http.Client } fails { GhError } { request(gh, "POST", path, body)? }
 pub fn gh_put(gh: Gh, path: str, body: str) -> str needs { http.Client } fails { GhError } { request(gh, "PUT", path, body)? }
+pub fn gh_patch(gh: Gh, path: str, body: str) -> str needs { http.Client } fails { GhError } { request(gh, "PATCH", path, body)? }
 pub fn gh_delete(gh: Gh, path: str) needs { http.Client } fails { GhError } { let _ = request(gh, "DELETE", path, "")? }
 
 pub fn decode_or<T: std.Json>(text: str, what: str) -> T fails { GhError } {
@@ -172,6 +174,50 @@ pub fn require_fork_approval(gh: Gh, repo: str) needs { http.Client } fails { Gh
     let _ = gh_put(gh, "/repos/$repo/actions/permissions/fork-pr-contributor-approval", "{\"approval_policy\":\"all_external_contributors\"}")?
 }
 
+// ---- routing macOS jobs here ------------------------------------------------------------
+
+/// The repository variable a workflow takes its macOS runner from, falling back to
+/// GitHub's Macs when it is not set:
+///     runs-on: ${{ fromJSON(vars.MACOS_RUNNER || '"macos-15"') }}
+/// GitHub always gives a job that asks for one of its own labels (macos-15) to its own
+/// Macs, even when a self-hosted runner carries that label, so the job must name ours.
+pub const ROUTE_VARIABLE: str = "MACOS_RUNNER"
+pub const ROUTE_VALUE: str = "[\"self-hosted\",\"macOS\",\"ARM64\",\"tart\"]"
+
+@derive(std.Json) pub struct GhVariable { pub name: str = "", pub value: str = "" }
+@derive(std.Json) priv struct GhVariables { variables: Vec<GhVariable> = [] }
+@derive(std.Json) priv struct VariableBody { name: str, value: str }
+
+/// Whether a variable's value names this runner (spaces don't matter).
+pub fn is_route_value(v: str) -> bool { v.replace(" ", "").trim() == ROUTE_VALUE }
+
+/// The value of MACOS_RUNNER in `repo`, or .None when it is not set.
+pub fn route_variable(gh: Gh, repo: str) -> Option<str> needs { http.Client } fails { GhError } {
+    let vs: GhVariables = decode_or(gh_get(gh, "/repos/$repo/actions/variables?per_page=30")?, "variables")?
+    for v in vs.variables { if v.name == ROUTE_VARIABLE { return .Some(v.value.clone()) } }
+    .None
+}
+
+/// Points `repo`'s macOS jobs at this runner. A value someone else set is left alone:
+/// returns whether the variable names this runner now.
+pub fn route_here(gh: Gh, repo: str) -> bool needs { http.Client } fails { GhError } {
+    match route_variable(gh, repo)? {
+        .Some(v) => is_route_value(v)
+        .None => {
+            let _ = gh_post(gh, "/repos/$repo/actions/variables", std.json.encode(VariableBody { name: ROUTE_VARIABLE, value: ROUTE_VALUE }))?
+            true
+        }
+    }
+}
+
+/// Sends `repo`'s macOS jobs back to GitHub's Macs: removes MACOS_RUNNER if it names
+/// this runner.
+pub fn route_away(gh: Gh, repo: str) needs { http.Client } fails { GhError } {
+    if route_variable(gh, repo)? is .Some(v) {
+        if is_route_value(v) { gh_delete(gh, "/repos/$repo/actions/variables/$ROUTE_VARIABLE")? }
+    }
+}
+
 /// This host's offline runner registrations in REPO (left by a crash).
 pub fn stale_runners(gh: Gh, repo: str, prefix: str) -> Vec<GhRunner> needs { http.Client } fails { GhError } {
     let rs: GhRunners = decode_or(gh_get(gh, "/repos/$repo/actions/runners?per_page=100")?, "runners")?
@@ -216,4 +262,11 @@ test "runs decode with null actors and repositories" {
     ]}"#)?
     assert runs.workflow_runs.len() == 1 && runs.workflow_runs[0].triggering_actor.is_none()
     assert !run_allowed(runs.workflow_runs[0], ["me"], true)
+}
+
+test "the route value is what the workflows parse, in any spacing" {
+    assert is_route_value("[\"self-hosted\",\"macOS\",\"ARM64\",\"tart\"]")
+    assert is_route_value("[\"self-hosted\", \"macOS\", \"ARM64\", \"tart\"]")
+    assert !is_route_value("\"macos-15\"")
+    assert !is_route_value("[\"self-hosted\",\"linux\"]")
 }
