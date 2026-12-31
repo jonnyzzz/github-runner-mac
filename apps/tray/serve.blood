@@ -201,6 +201,7 @@ pub fn free_slot(slots: [Slot], count: u64, foreign: u64) -> Option<u64> {
 @derive(std.Json) pub struct HistoryEntry {
     pub repo: str = ""
     pub vm: str = ""
+    pub runner: str = ""
     pub result: str = ""
     pub run_id: str = ""
     pub url: str = ""
@@ -247,12 +248,27 @@ fn end_slots(move slots: Vec<Slot>) needs { std.sys.Process } {
 
 @derive(std.Json) pub struct GhRunInfo { pub head_sha: str, pub status: str, pub html_url: str = "" }
 
+/// Whether one of the jobs ran on `runner`.
+pub fn ran_on(jobs: GhJobs, runner: str) -> bool {
+    if runner.is_empty() { return false }
+    for j in jobs.jobs { if j.runner_name is .Some(n) { if n == runner { return true } } }
+    false
+}
+
 /// A job that started but never finished on its VM (the VM died, or the runner was
 /// stopped): GitHub would show it running for ~10 minutes more. Cancel its run and say
 /// why on the commit.
+/// The run id comes from the guard's report inside the VM, which job code can rewrite, so
+/// GitHub must confirm first that the run had a job on this slot's runner, whose name the
+/// host made; otherwise a job could have the host cancel and mark any run of the repository.
 pub fn tell_github(gh: Gh, e: HistoryEntry, why: str) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let job = if e.job.is_empty() { "a job" } else { "job \"${e.job}\"" }
     let ok = try {
+        let jobs: GhJobs = decode_or(gh_get(gh, "/repos/${e.repo}/actions/runs/${e.run_id}/jobs?filter=latest&per_page=100")?, "jobs of run ${e.run_id}")?
+        if !ran_on(jobs, e.runner) {
+            journal("dispatcher", "[${e.repo}] Not cancelling run ${e.run_id}: GitHub shows no job of it on runner ${e.runner} (the VM's report does not match)")
+            return
+        }
         let run: GhRunInfo = decode_or(gh_get(gh, "/repos/${e.repo}/actions/runs/${e.run_id}")?, "run ${e.run_id}")?
         if run.status != "completed" { let _ = gh_post(gh, "/repos/${e.repo}/actions/runs/${e.run_id}/cancel", "")? }
         // GitHub takes at most 140 characters.
@@ -322,17 +338,38 @@ pub fn routed_repos(logs: str) -> Vec<str> needs { std.sys.Fs } {
 
 /// While the runner serves: the served repositories send their macOS jobs here. Ones
 /// served before but not now get theirs back.
+/// logs/routed lists every repository whose MACOS_RUNNER may be this runner's: it is
+/// written before a variable is set (so a crash can't leave one behind unlisted), and a
+/// repository stays in it until its variable is really gone.
 fn route_jobs_here(gh: Gh, logs: str, repos: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client } {
     route_jobs_away(gh, logs, repos)
+    // Still listed and not served: their unset failed; keep them for the next try.
+    let stale: Vec<str> = []
+    for r in routed_repos(logs) { if !has(repos, r) { stale.push(r.clone()) } }
+    let intent: Vec<str> = []
+    for r in stale { intent.push(r.clone()) }
+    for r in repos { intent.push(r.clone()) }
+    write_routed(logs, intent)
     let done: Vec<str> = []
+    // An error leaves it unknown whether the variable got set: stays listed (unsetting
+    // removes only this runner's value, so that is safe).
+    let unsure: Vec<str> = []
     for r in repos {
-        let ok = route_here(gh, r) catch { GhError { what } => { journal("dispatcher", "[$r] Could not set $ROUTE_VARIABLE: $what"); false } }
-        if ok { done.push(r.clone()) } else { journal("dispatcher", "[$r] $ROUTE_VARIABLE is set to something else; left as it is") }
+        let ok = route_here(gh, r) catch { GhError { what } => { journal("dispatcher", "[$r] Could not set $ROUTE_VARIABLE: $what"); unsure.push(r.clone()); continue } }
+        if ok { done.push(r.clone()) } else { journal("dispatcher", "[$r] $ROUTE_VARIABLE is not this runner's; left as it is") }
     }
-    let text = ""
-    for r in done { text.push("$r\n") }
-    let _ = std.sys.write_text("$logs/routed", text) catch { std.sys.IoError { .. } => () }
+    let listed: Vec<str> = []
+    for r in stale { listed.push(r.clone()) }
+    for r in unsure { listed.push(r.clone()) }
+    for r in done { listed.push(r.clone()) }
+    write_routed(logs, listed)
     if !done.is_empty() { journal("dispatcher", "$ROUTE_VARIABLE points the macOS jobs of ${join(done, " ")} here") }
+}
+
+fn write_routed(logs: str, repos: [str]) needs { std.sys.Fs } {
+    let text = ""
+    for r in repos { text.push("$r\n") }
+    if text.is_empty() { remove_file("$logs/routed") } else { let _ = std.sys.write_text("$logs/routed", text) catch { std.sys.IoError { .. } => () } }
 }
 
 /// When the runner stops: the repositories this runner had set get GitHub's Macs back
@@ -345,9 +382,7 @@ fn route_jobs_away(gh: Gh, logs: str, keep: [str]) needs { std.sys.Env, std.sys.
         let _ = route_away(gh, r) catch { GhError { what } => { journal("dispatcher", "[$r] Could not unset $ROUTE_VARIABLE: $what"); left.push(r.clone()); continue } }
         back.push(r.clone())
     }
-    let text = ""
-    for r in left { text.push("$r\n") }
-    if text.is_empty() { remove_file("$logs/routed") } else { let _ = std.sys.write_text("$logs/routed", text) catch { std.sys.IoError { .. } => () } }
+    write_routed(logs, left)
     if !back.is_empty() { journal("dispatcher", "$ROUTE_VARIABLE removed: new macOS jobs of ${join(back, " ")} go to GitHub's Macs") }
 }
 
@@ -541,4 +576,14 @@ test "foreign running VMs count against the host limit" {
 test "setuid mode strings" {
     assert setuid_mode("-r-sr-xr-x") && setuid_mode("-rwsr-xr-x")
     assert !setuid_mode("-rwxr-xr-x") && !setuid_mode("-rwSr-xr-x") && !setuid_mode("")
+}
+
+test "a lost job is reported only for a run that GitHub shows on the slot's own runner" {
+    let jobs = GhJobs { jobs: [
+        GhJob { id: 1, run_id: 7, status: "in_progress", labels: [], runner_name: .Some("ghr-m-1-x") },
+        GhJob { id: 2, run_id: 7, status: "queued", labels: [], runner_name: .None },
+    ] }
+    assert ran_on(jobs, "ghr-m-1-x")
+    assert !ran_on(jobs, "ghr-m-2-y")
+    assert !ran_on(jobs, "")
 }

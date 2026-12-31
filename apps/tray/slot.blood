@@ -128,6 +128,8 @@ pub fn build_result(g: GuardJob, log: str, booted: bool) -> str {
     pub finished: i64
     pub repo: str
     pub vm: str
+    /// The runner's name, made by the host (trusted, unlike the guard's report).
+    pub runner: str = ""
     pub result: str
     pub rc: i64
     pub job_started: str
@@ -140,10 +142,10 @@ pub fn build_result(g: GuardJob, log: str, booted: bool) -> str {
     pub ref: str
 }
 
-pub fn history_line(repo: str, vm: str, started: i64, finished: i64, rc: i64, g: GuardJob, log: str, booted: bool) -> HistoryLine {
+pub fn history_line(repo: str, vm: str, runner: str, started: i64, finished: i64, rc: i64, g: GuardJob, log: str, booted: bool) -> HistoryLine {
     let id = if numeric_id(g.run_id) { g.run_id.clone() } else { "" }
     HistoryLine {
-        started, finished, repo: repo.clone(), vm: vm.clone(), result: build_result(g, log, booted), rc,
+        started, finished, repo: repo.clone(), vm: vm.clone(), runner: runner.clone(), result: build_result(g, log, booted), rc,
         job_started: job_started_at(log), run_id: id.clone(),
         url: if id.is_empty() { "" } else { "https://github.com/$repo/actions/runs/$id" },
         workflow: clean(g.workflow), job: clean(g.job), event: clean(g.event), actor: clean(g.actor), ref: clean(g.ref),
@@ -403,14 +405,14 @@ priv fn guard_job(vm: str) -> GuardJob needs { std.sys.Fs, std.sys.Process } {
 
 priv fn record(job: SlotJob, rc: i64, g: GuardJob, booted: bool) needs { std.sys.Fs, std.sys.Clock } {
     let log = read_or_empty("${job.logs}/${job.vm}.runner.log")
-    let h = history_line(job.repo, job.vm, job.started, now_secs(), rc, g, log, booted)
+    let h = history_line(job.repo, job.vm, job.runner_name, job.started, now_secs(), rc, g, log, booted)
     append_line("${job.logs}/history.jsonl", std.json.encode(h))
 }
 
 test "build results from the guard and the runner's log" {
     let ok = GuardJob { run_id: "123", workflow: "CI\u{7}", job: "build", allowed: true }
     let log = "2026-12-30 23:05:17Z: Listening for Jobs\n2026-12-30 23:05:19Z: Running job: build\n2026-12-30 23:06:00Z: Job build completed with result: Succeeded\n"
-    let h = history_line("a/b", "ghr-job-1-x", 10, 20, 0, ok, log, true)
+    let h = history_line("a/b", "ghr-job-1-x", "ghr-m-1-x", 10, 20, 0, ok, log, true)
     assert h.result == "Succeeded" && h.run_id == "123" && h.url == "https://github.com/a/b/actions/runs/123"
     assert h.job_started == "2026-12-30 23:05:19Z" && h.workflow == "CI "
     assert build_result(GuardJob { allowed: false }, log, true) == "Denied"
@@ -418,7 +420,8 @@ test "build results from the guard and the runner's log" {
     assert build_result(ok, "", false) == "VMFailed"
     assert build_result(ok, "Listening for Jobs\n", true) == "NoJob"
     let bad = GuardJob { run_id: "1; rm -rf /" }
-    assert history_line("a/b", "v", 1, 2, 0, bad, "", true).url == ""
+    assert history_line("a/b", "v", "r", 1, 2, 0, bad, "", true).url == ""
+    assert h.runner == "ghr-m-1-x"
 }
 
 test "texts from the guest are cleaned and cut" {

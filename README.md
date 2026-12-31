@@ -1,20 +1,118 @@
 # github-runner-mac
 
-Ephemeral, VM-isolated GitHub Actions runners on an Apple Silicon Mac, with a
-blood-octopus menu bar app to watch and control them.
+Your Apple Silicon Mac as GitHub Actions macOS runners. Every job gets a brand-new macOS
+VM, which is deleted when the job ends; no job code ever runs on the Mac itself.
+**Runner Octopus** 🐙, a menu bar app written in [Blood](https://blood-lang.org), is the
+runner: launch it and your repositories' macOS jobs come here, quit it and they go back
+to GitHub's Macs.
 
-- **Every job runs in a brand-new macOS VM** cloned from a golden snapshot. The VM is
-  deleted when the job ends. No job code ever runs on the host.
-- **Only your own runs, or external PRs you approved,** can reach the Mac.
+What it is for:
+
+- **macOS CI on your own Mac.** While the app runs, it points the macOS jobs of the
+  repositories you chose at this Mac; when it stops, they fall back to GitHub's `macos-15`.
+  A workflow needs one line for that ([Use it from a workflow](#use-it-from-a-workflow)).
+- **Signing and notarizing macOS apps** (planned). Your Developer ID and notary keys stay
+  in this Mac's keychain and never enter a VM; the app signs what a job built, after you
+  approve it ([Signing and notarization](#signing-and-notarization-planned)).
+- **Only your runs.** Jobs run only for the GitHub users you allow, and external PRs only
+  after you approve them ([Who can use the runner](#who-can-use-the-runner)).
 - **Several repositories** share up to two VMs at a time, Apple's limit per Mac.
-- **Runner Octopus** 🐙, a menu bar app written in [Blood](https://blood-lang.org), *is*
-  the runner: launch it and the runner works. Its menu shows the running and recent
-  builds (click to open them on GitHub), and its Settings window picks the VMs, the
-  repositories and the allowed users.
 
 <p align="center">
-  <img src="docs/runner-octopus.png" width="439" alt="Runner Octopus: the menu bar octopus with a half-green, half-gray dot, and its menu: runner on, 2 VMs, a redvig build running for 12 minutes, Recent builds, Stop runner, Start at login, Settings, Open journal">
+  <img src="docs/runner-octopus.png" width="439" alt="Runner Octopus menu: runner on with 4 repositories and 2 VMs, macOS jobs of 4 repositories come here (MACOS_RUNNER), a redvig build running for 12 minutes, Recent builds, VM image, Stop runner, Settings, Open journal, Start at login">
 </p>
+
+## Quick start
+
+You need an Apple Silicon Mac, [Tart](https://github.com/openai/tart), and the GitHub
+CLI logged in (`gh auth login`); the app uses gh's token, so it never asks for one.
+
+1. **Install Tart and softnet**, once, in Terminal (they need Homebrew and `sudo`; the
+   app's menu shows ⚠️ with the command when one is missing):
+
+   ```bash
+   brew tap openai/tools && brew trust --formula openai/tools/softnet; brew install openai/tools/tart
+   # Again after each `brew upgrade softnet`: softnet keeps job VMs off your LAN and VPN.
+   sudo chown root "$(readlink -f "$(command -v softnet)")" && sudo chmod u+s "$(readlink -f "$(command -v softnet)")"
+   ```
+
+2. **Install the app** from the latest release ([Install](#install)).
+3. **VM image > Update image** in its menu builds the VM image: it downloads the macOS 15
+   base image (~40 GB) the first time, installs the latest Actions runner and turns SSH off.
+4. **VM image > Check a fresh VM** clones the image as a job would get it and checks it
+   from inside: macOS, the runner, internet, disk space, SSH off, what the VM can reach,
+   and the guard (below).
+5. **Settings…** picks the VMs, the repositories and the users:
+
+   <p align="center">
+     <img src="docs/settings.png" width="480" alt="Runner Octopus Settings: 1 or 2 VMs, CPU, memory, disk, network, the repositories to serve, the allowed users">
+   </p>
+
+   - **Virtual machines:** 1 or 2 at a time, with one CPU, memory and disk setting for
+     all, and the network (softnet or NAT).
+   - **Repositories:** your GitHub repositories as checkboxes, or any `owner/name`.
+   - **Allowed users:** whose runs may use this Mac.
+
+   **Save** writes `~/Library/Application Support/Runner Octopus/settings.json`; the
+   runner picks it up once its running jobs are done.
+6. **Change `runs-on`** in your workflows, as below.
+
+The token needs admin rights on each repository: classic `repo` scope, or fine-grained
+"Administration: write", "Actions: read", "Commit statuses: write" and "Variables: write".
+No secrets live in this repository.
+
+## Use it from a workflow
+
+Let the job run here while the runner is on, and on GitHub's Macs otherwise:
+
+```yaml
+jobs:
+  build:
+    runs-on: ${{ fromJSON(vars.MACOS_RUNNER || '"macos-15"') }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: sw_vers
+```
+
+While the runner is on, the app sets the repository variable `MACOS_RUNNER` to
+`["self-hosted","macOS","ARM64","tart"]` in every repository it serves. When you stop the
+runner, quit the app, or save new settings, it removes the variable, and new jobs go to
+GitHub's `macos-15` again. It never changes a `MACOS_RUNNER` that someone else set, and the
+menu shows how many repositories send their jobs here. Jobs that were already queued for
+this Mac when it stopped wait for it to come back. If the Mac loses power or the app
+crashes, the variable stays set, so new macOS jobs also queue for this Mac until the app
+starts again, removes the variables of repositories it no longer serves, and serves the rest.
+
+Why the variable: GitHub always gives a job that asks for one of its own labels, such as
+`macos-15`, to its own Macs, even when a self-hosted runner with that label is online and
+idle (tested on run 52937834819).
+
+To always use this Mac, name its labels: `runs-on: [self-hosted, macOS, ARM64, tart]`. A
+job must ask for the `tart` label, and all its labels must be among
+`self-hosted, macOS, ARM64, tart`. In a matrix, put the label list in the matrix value, for
+example `runner: [self-hosted, macOS, ARM64, tart]` with `runs-on: ${{ matrix.runner }}`.
+
+The VM is `ghcr.io/cirruslabs/macos-sequoia-base`: **macOS 15**, like GitHub's `macos-15`,
+with Apple Silicon, 4 CPUs, 16 GB and a 120 GB disk (about 85 GB free) by default; Homebrew,
+git, gh, jq, Python and the Xcode **Command Line Tools**, but **no Xcode.app** (see
+[Known differences](#known-differences-from-github-hosted-macos-runners)).
+
+## Signing and notarization (planned)
+
+Not built yet. The design, so that a job never holds a key:
+
+- **The keys stay on the host.** The Developer ID identity is in this Mac's keychain, and
+  the notarization credentials are a `xcrun notarytool store-credentials` profile there.
+  Nothing secret is passed to a VM, so job code cannot steal it.
+- **The host signs what a job built.** A job leaves its `.app`, `.pkg` or `.dmg` in the VM
+  and waits. The app copies it out, signs it (`codesign --options runtime --timestamp`),
+  notarizes and staples it, and puts the result back into the VM for the job to upload.
+- **You approve every signature.** The risk left is a job getting arbitrary code signed
+  under your name, so each request asks you first: the repository, run, tag or commit,
+  who started it, the file names and their SHA-256. Nothing is signed without a click,
+  and an unanswered request times out.
 
 ## How it works
 
@@ -25,11 +123,11 @@ dispatcher as its own child process, and "Start at login" is an ordinary login i
 ```
         GitHub (your repositories)                            this Mac (host)
   ┌──────────────────────────────────┐                  ┌─────────────────────────────────────────┐
-  │ job: runs-on [self-hosted,       │  poll: queued    │ Runner Octopus.app (menu bar)           │
-  │      macOS, ARM64, tart]         │  jobs, by job ID │  └ runner-octopus --serve  (dispatcher) │
-  │ run by you, or an external PR    │◄─────────────────┤     for each allowed queued job, if a   │
-  │ you approved                     │  single-use      │     VM slot is free (1 or 2):           │
-  │                                  │  runner config   │     └ runner-octopus --slot N REPO      │
+  │ job: runs-on MACOS_RUNNER        │  poll: queued    │ Runner Octopus.app (menu bar)           │
+  │   = [self-hosted, macOS, ARM64,  │  jobs, by job ID │  └ runner-octopus --serve  (dispatcher) │
+  │      tart] while the app is on   │◄─────────────────┤     for each allowed queued job, if a   │
+  │ run by you, or an external PR    │  single-use      │     VM slot is free (1 or 2):           │
+  │ you approved                     │  runner config   │     └ runner-octopus --slot N REPO      │
   └──────────────▲───────────────────┘◄─────────────────┤        1. JIT config (one job only)     │
                  │ exactly one job                      │        2. tart clone golden → ghr-job-… │
   ┌──────────────┴───────────────────────────┐          │        3. tart run (headless)           │
@@ -43,91 +141,6 @@ dispatcher as its own child process, and "Start at login" is an ordinary login i
 The Actions runner is installed only in the golden VM image. The host never has one, so it
 cannot run a job even by mistake: every job gets a fresh copy-on-write clone of the golden
 VM, which is deleted when the job ends.
-
-## Use it from a workflow
-
-The usual way: let the job fall back to GitHub's Macs whenever this Mac is off.
-
-```yaml
-jobs:
-  build:
-    runs-on: ${{ fromJSON(vars.MACOS_RUNNER || '"macos-15"') }}
-    steps:
-      - run: sw_vers
-```
-
-While the runner is on, the app sets the repository variable `MACOS_RUNNER` to
-`["self-hosted","macOS","ARM64","tart"]` in every repository it serves, so their macOS jobs
-come here. When you stop the runner or quit the app, it removes the variable again, and new
-jobs go to GitHub's `macos-15`. It never changes a `MACOS_RUNNER` that someone else set.
-Jobs that were already queued for this Mac when it stopped wait for it to come back.
-
-Why the one line in the workflow is needed: GitHub always gives a job that asks for one of
-its own labels, such as `macos-15`, to its own Macs, even when a self-hosted runner with that
-label is online and idle (tested on run 52937834819).
-
-To always use this Mac, name its labels:
-
-```yaml
-jobs:
-  build:
-    runs-on: [self-hosted, macOS, ARM64, tart]
-    steps:
-      - uses: actions/checkout@v7        # v7 also supports SHA-256 repositories
-        with:
-          persist-credentials: false
-      - run: sw_vers
-```
-
-A job must ask for the `tart` label, and all its labels must be among
-`self-hosted, macOS, ARM64, tart`. In a matrix, put the label list in the matrix value, for example
-`runner: [self-hosted, macOS, ARM64, tart]` with `runs-on: ${{ matrix.runner }}`.
-
-The VM is `ghcr.io/cirruslabs/macos-sequoia-base`: **macOS 15**, like GitHub's `macos-15`.
-It has Apple Silicon, 4 CPUs, 16 GB and a 120 GB disk with about 85 GB free; Homebrew, git,
-gh, jq, Python and the Xcode **Command Line Tools**, but **no Xcode.app** (see *Known
-differences*).
-
-## Setup
-
-You need an Apple Silicon Mac, [Tart](https://github.com/openai/tart), and the GitHub
-CLI logged in (`gh auth login`). The app uses gh's token, so it never asks for one.
-Two commands run once in Terminal, because they need Homebrew or `sudo`; the app's menu
-shows each of them (⚠️) when it is missing:
-
-```bash
-brew tap openai/tools && brew trust --formula openai/tools/softnet; brew install openai/tools/tart
-# Again after each `brew upgrade softnet`: softnet keeps job VMs off your LAN and Tailscale.
-sudo chown root "$(readlink -f "$(command -v softnet)")" && sudo chmod u+s "$(readlink -f "$(command -v softnet)")"
-```
-
-Then install the app (see [Install](#install)), and in its menu:
-
-1. **VM image > Update image** builds the golden VM: it pulls the macOS 15 base image
-   (~40 GB) the first time, installs the latest Actions runner and turns SSH off.
-2. **VM image > Check a fresh VM** clones it as a job would get it and checks it from
-   inside: macOS, the runner, internet, disk space, SSH off, what the VM can reach, and
-   the guard allowing what it must and denying a privileged event and a stranger's push
-   (each denial powers its own fresh VM off).
-3. **Settings…**:
-
-<p align="center">
-  <img src="docs/settings.png" width="480" alt="Runner Octopus Settings: 1 or 2 VMs, CPU, memory, disk, network, the repositories to serve, the allowed users">
-</p>
-
-- **Virtual machines:** 1 or 2 at a time (Apple allows 2 per Mac), with one CPU, memory
-  and disk setting for all, and the network (softnet or NAT).
-- **Repositories:** your GitHub repositories as checkboxes, or any `owner/name`.
-- **Allowed users:** whose runs may use this Mac.
-
-**Save** writes `~/Library/Application Support/Runner Octopus/settings.json` and restarts
-the dispatcher once the running jobs are done; on start, it requires approval for external
-contributors' PRs on the chosen repositories. Then switch the repositories' macOS jobs to the
-labels above.
-
-No secrets live in this repository. The token needs admin rights on each repository:
-classic `repo` scope, or fine-grained "Administration: write" plus "Actions: read" and
-"Commit statuses: write" and "Variables: write".
 
 ## Who can use the runner
 
@@ -163,6 +176,7 @@ Approve an external PR in its *Checks* tab or on the run page ("Approve and run"
 | Job code on the host | Never, and it can't: the Actions runner exists only in the VM image. The host runs only the app and `tart`; the scripts in `guest/` are piped into VMs and run there. Even the app is built and UI-tested in VMs. |
 | Leftovers between jobs | Each job gets a fresh APFS clone of the golden VM, deleted afterwards. The VM namespace (`ghr-job-*`) is swept on start. |
 | Runner credentials | Single-use JIT config. It reaches the guest over stdin and goes into `ACTIONS_RUNNER_INPUT_JITCONFIG` (not argv). Leftover registrations are deleted, including offline ones after a crash. |
+| Signing keys | Never in a VM. Signing is planned on the host, with your approval for each request (see [Signing and notarization](#signing-and-notarization-planned)). |
 | Repository variables | The app writes only `MACOS_RUNNER`, only in the repositories chosen in Settings, and removes only a value it set itself. |
 | Host token | gh's, read at runtime. Used by the dispatcher (Blood's HTTP client, TLS by AWS-LC) and `gh`. Never passed to a VM, never logged. `logs/` is `chmod 700`. |
 | Jobs lost mid-way | *Stop now* stops the runner inside the VM first, so GitHub shows the job as cancelled at once. If a VM dies outright, no runner is left to report, so the dispatcher cancels the workflow run and posts a commit status saying why (GitHub itself frees that job only after its own timeout). |
@@ -208,9 +222,12 @@ half per VM slot, or is whole with 1 VM:
 
 The menu shows:
 
-- the runner's state and the VM size, or ⚠️ and what to fix when it can't run;
+- the runner's state, or ⚠️ and what to fix when it can't run;
+- how many repositories send their macOS jobs here (`MACOS_RUNNER`);
 - each **running build**: click it to open the job on GitHub;
 - **Recent builds** (a submenu): click one to open its run;
+- **VM image** (a submenu): the image size, the last check, *Check a fresh VM*, *Update
+  image*, *Rebuild from the base image*;
 - **Stop runner** / **Start runner**, **Start at login**, **Settings…**, **Open journal**,
   **Open logs folder**, **Quit**.
 
