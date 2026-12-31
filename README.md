@@ -85,7 +85,8 @@ Then install the app (see [Install](#install)), and in its menu:
    (~40 GB) the first time, installs the latest Actions runner and turns SSH off.
 2. **VM image > Check a fresh VM** clones it as a job would get it and checks it from
    inside: macOS, the runner, internet, disk space, SSH off, what the VM can reach, and
-   the guard allowing and denying what it must (a denial powers the VM off).
+   the guard allowing what it must and denying a privileged event and a stranger's push
+   (each denial powers its own fresh VM off).
 3. **Settings…**:
 
 <p align="center">
@@ -144,7 +145,7 @@ Approve an external PR in its *Checks* tab or on the run page ("Approve and run"
 | Jobs lost mid-way | *Stop now* stops the runner inside the VM first, so GitHub shows the job as cancelled at once. If a VM dies outright, no runner is left to report, so the dispatcher cancels the workflow run and posts a commit status saying why (GitHub itself frees that job only after its own timeout). |
 | macOS permissions | None beyond a login item: no LaunchAgent, no background item, no Keychain or screen access of its own. |
 | VM ↔ VM / host | No shared folders, clipboard, audio or USB. SSH and Screen Sharing are disabled in the golden image, so one VM can't log into another with the image's `admin/admin`. Network: see below. |
-| Runaway jobs | `IDLE_TIMEOUT` with no job, `JOB_TIMEOUT` overall, bounded `tart exec`/`stop`, and verified deletion. |
+| Runaway jobs | A VM ends after 10 minutes without a job and after 4 hours in all (constants in `apps/tray/slot.blood`); every `tart exec`/`stop` is bounded, and deletion is verified. |
 | Golden image updates | *Update image* refreshes a *staging* clone (runner tarball checked against GitHub's SHA-256), validates it, and only then replaces the golden VM. |
 
 The design was audited by Codex (OpenAI). Its findings were fixed in `32e218e` and

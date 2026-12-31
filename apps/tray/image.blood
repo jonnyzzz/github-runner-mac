@@ -15,7 +15,7 @@ priv const REFRESH_SECS: u64 = 1800
 /// BASE_IMAGE, pulled again) or "check".
 pub fn image_main(what: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let logs = logs_dir()
-    let _ = std.sys.Fs.make_dir_all(logs) catch { std.sys.IoError { .. } => () }
+    make_logs_dir(logs)
     let lock = std.sys.Fs.try_lock_path("$logs/image.lock") catch { std.sys.IoError { .. } => .None }
     let held = match move lock {
         .Some(l) => l
@@ -123,48 +123,78 @@ pub fn prepare_golden(rebuild: bool, log: str) -> str needs { std.sys.Env, std.s
     ""
 }
 
-/// Clones the golden VM as a job would get it, checks it from inside (guest/check-guest.sh),
-/// then the guard: allowed cases inside the script, and a denied event last, which must
-/// power the VM off. "" when everything passed, else what failed.
+/// Clones the golden VM as a job would get it and checks it from inside
+/// (guest/check-guest.sh: the VM, and the guard allowing what it must). Then the guard
+/// must deny, each in a fresh clone because a denial powers the VM off: a privileged
+/// event from an allowed user, and a push from someone else. "" when all passed.
 pub fn check_vm(log: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let s = load_settings()
     let why = vm_room(s)
     if !why.is_empty() { return why }
     if !vm_exists(GOLDEN_VM) { return "the golden VM $GOLDEN_VM is missing (Update image)" }
-    let tart = tart_path()
     let root = root_dir()
-    let vm = "$CHECK_VM_PREFIX${compact_stamp(now_secs())}"
-    let t0 = now_secs()
-    if !run_logged([tart.clone(), "clone", GOLDEN_VM, vm.clone()], log, 600) { return "tart clone failed" }
-    let _ = run_logged([tart.clone(), "set", vm.clone(), "--random-mac"], log, 60)
-    let child = match boot_vm("image", vm, s.network, log) {
-        .Some(c) => c
-        .None => { remove_vm(vm); return "the VM did not start" }
-    }
-    if !wait_for_agent(vm, mut child) { child.abort(); remove_vm(vm); return "the guest agent did not come up" }
-    journal("image", "Fresh VM $vm up in ${now_secs() - t0}s; checking it from inside")
     let user = s.allowed_users.get_cloned(0) ?? "nobody"
+    let t0 = now_secs()
+    let vm = "$CHECK_VM_PREFIX${compact_stamp(t0)}"
+    let child = match fresh_vm(vm, s.network, log) {
+        .Some(c) => c
+        .None => return "the fresh VM did not come up"
+    }
+    journal("image", "Fresh VM $vm up in ${now_secs() - t0}s; checking it from inside")
     let msg = if !install_guard(root, vm) { "the guard hook was not installed intact" }
         else if !guest_script(vm, "$root/guest/check-guest.sh", [GUEST_RUNNER_DIR, s.network.clone(), GUEST_HOOK, user.clone()], log, 300) { "a check inside the VM failed" }
-        else { deny_powers_off(vm, user, mut child) }
-    let _ = run_for([tart.clone(), "stop", "--timeout", "10", vm.clone()], 30)
+        else { "" }
+    let _ = run_for([tart_path(), "stop", "--timeout", "10", vm.clone()], 30)
+    let _ = reap(move child, 30)
+    remove_vm(vm)
+    if !msg.is_empty() { return msg }
+    for c in [("pull_request_target", user.clone(), "a pull_request_target job of an allowed user"), ("push", "outsider", "a push by someone not allowed")] {
+        let m = deny_case(root, s.network, user, c.0, c.1, c.2, log)
+        if !m.is_empty() { return m }
+        journal("image", "Guard denied ${c.2}, and the VM powered off")
+    }
+    ""
+}
+
+/// Clones the golden VM as `vm` and boots it; its `tart run` once the guest agent answers.
+priv fn fresh_vm(vm: str, network: str, log: str) -> Option<std.sys.IoChild> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let tart = tart_path()
+    if !run_logged([tart.clone(), "clone", GOLDEN_VM, vm.clone()], log, 600) { remove_vm(vm); return .None }
+    let _ = run_logged([tart, "set", vm.clone(), "--random-mac"], log, 60)
+    let child = match boot_vm("image", vm, network, log) {
+        .Some(c) => c
+        .None => { remove_vm(vm); return .None }
+    }
+    if !wait_for_agent(vm, mut child) { child.abort(); remove_vm(vm); return .None }
+    .Some(move child)
+}
+
+/// In a fresh clone with the guard installed: a job of `event` triggered by `actor` (the
+/// allowed user being `user`) must be denied, and the denial must power the VM off.
+priv fn deny_case(root: str, network: str, user: str, event: str, actor: str, what: str, log: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let vm = "$CHECK_VM_PREFIX${compact_stamp(now_secs())}-deny"
+    let child = match fresh_vm(vm, network, log) {
+        .Some(c) => c
+        .None => return "the fresh VM for the guard's denial did not come up"
+    }
+    let msg = if !install_guard(root, vm) { "the guard hook was not installed intact" } else { powers_off(vm, user, event, actor, what, mut child) }
+    let _ = run_for([tart_path(), "stop", "--timeout", "10", vm.clone()], 30)
     let _ = reap(move child, 30)
     remove_vm(vm)
     msg
 }
 
-/// A pull_request_target job must be denied, and the denial must power the VM off.
-priv fn deny_powers_off(vm: str, user: str, mut child: std.sys.IoChild) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let script = "echo '{}' >/tmp/event.json; /usr/bin/env -i HOME=\"$$HOME\" PATH=/usr/bin:/bin GITHUB_TRIGGERING_ACTOR=\"$$1\" GITHUB_EVENT_NAME=pull_request_target GITHUB_REPOSITORY=owner/repo GITHUB_EVENT_PATH=/tmp/event.json GITHUB_RUN_ID=42 RUNNER_ALLOWED_ACTORS=\"$$1\" RUNNER_ALLOW_APPROVED_FORK_PRS=false /bin/bash --noprofile --norc -e -o pipefail \"$$2\" >/dev/null 2>&1; echo \"rc=$$?\""
-    let out = run_for([tart_path(), "exec", vm.clone(), "/bin/bash", "-c", script, "_", user.clone(), GUEST_HOOK], 60) ?? ""
-    if out.contains("rc=0") { return "the guard allowed a pull_request_target job" }
+priv fn powers_off(vm: str, user: str, event: str, actor: str, what: str, mut child: std.sys.IoChild) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let script = "echo '{}' >/tmp/event.json; /usr/bin/env -i HOME=\"$$HOME\" PATH=/usr/bin:/bin GITHUB_TRIGGERING_ACTOR=\"$$2\" GITHUB_EVENT_NAME=\"$$3\" GITHUB_REPOSITORY=owner/repo GITHUB_EVENT_PATH=/tmp/event.json GITHUB_RUN_ID=42 RUNNER_ALLOWED_ACTORS=\"$$1\" RUNNER_ALLOW_APPROVED_FORK_PRS=false /bin/bash --noprofile --norc -e -o pipefail \"$$4\" >/dev/null 2>&1; echo \"rc=$$?\""
+    let out = run_for([tart_path(), "exec", vm.clone(), "/bin/bash", "-c", script, "_", user.clone(), actor.clone(), event.clone(), GUEST_HOOK], 60) ?? ""
+    if out.contains("rc=0") { return "the guard allowed $what" }
     let deadline = now_secs() + 60
     while now_secs() < deadline {
         let gone = child.try_wait() catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
         if gone.is_some() { return "" }
         std.time.sleep(std.time.seconds(2))
     }
-    "a denied job did not power the VM off"
+    "the guard denied $what, but the VM did not power off"
 }
 
 /// Stops and deletes one of the image tasks' VMs (never the golden VM or a job VM).

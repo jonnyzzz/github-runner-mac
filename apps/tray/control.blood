@@ -45,7 +45,7 @@ pub fn start_image(what: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process }
     let exe = self_exe()
     if exe.is_empty() { return }
     let logs = logs_dir()
-    let _ = std.sys.Fs.make_dir_all(logs) catch { std.sys.IoError { .. } => () }
+    make_logs_dir(logs)
     let _ = command_output(["/bin/bash", "-c", "\"$1\" --image \"$2\" </dev/null >>\"$3\" 2>&1 &", "_", exe, what.clone(), "$logs/journal.log"])
 }
 
@@ -54,7 +54,7 @@ pub fn start_serve() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.C
     let exe = self_exe()
     if exe.is_empty() { return }
     let logs = logs_dir()
-    let _ = std.sys.Fs.make_dir_all(logs) catch { std.sys.IoError { .. } => () }
+    make_logs_dir(logs)
     let _ = std.sys.write_text("$logs/serve.started", "${now_secs()}") catch { std.sys.IoError { .. } => () }
     let _ = command_output(["/bin/bash", "-c", "\"$1\" --serve \"$2\" </dev/null >>\"$3\" 2>&1 &", "_", exe, "$me", "$logs/journal.log"])
 }

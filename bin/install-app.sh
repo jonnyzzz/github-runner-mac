@@ -15,6 +15,7 @@ src="${1:?usage: bin/install-app.sh PATH/TO/Runner Octopus.app}"
 # Replacing the app stops its dispatcher: not while jobs run (Quit in its menu can wait).
 compgen -G "$LOG_DIR/slot-*.state" >/dev/null && die "jobs are running: use Quit in the Runner Octopus menu (Quit when they finish), then install"
 mkdir -p "$HOME/Applications" "$SUPPORT_DIR" "$LOG_DIR"
+chmod 700 "$LOG_DIR"   # job history, journal, runner logs
 pgrep -x runner-octopus >/dev/null && touch "$LOG_DIR/stop"
 pkill -x runner-octopus 2>/dev/null || true
 for _ in $(seq 1 20); do pgrep -x runner-octopus >/dev/null || break; sleep 0.5; done

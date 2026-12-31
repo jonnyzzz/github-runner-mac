@@ -19,6 +19,7 @@ namespace tray
 
 priv const NS_UTF8_STRING_ENCODING: u64 = 4u64
 priv const NS_VARIABLE_STATUS_ITEM_LENGTH: f64 = -1.0
+priv const NS_APPLICATION_ACTIVATION_POLICY_REGULAR: i64 = 0
 priv const NS_APPLICATION_ACTIVATION_POLICY_ACCESSORY: i64 = 1
 priv const NS_CONTROL_STATE_ON: i64 = 1
 priv const SM_STATUS_ENABLED: i64 = 1
@@ -392,7 +393,10 @@ priv fn open_path(path: str, app: str) needs { std.sys.Process } {
 }
 
 /// Opens the Settings window: another instance of this app, started with --settings.
+/// One Settings window at a time: an earlier one (perhaps behind other windows) is closed
+/// first, without saving.
 priv fn open_settings() needs { std.sys.Process } {
+    let _ = command_output(["/usr/bin/pkill", "-f", "MacOS/runner-octopus --settings"])
     let _ = command_output(["/usr/bin/open", "-n", "-b", "dev.github-runner-mac.tray", "--args", "--settings"])
 }
 
@@ -413,6 +417,13 @@ priv fn load_icon(file: str) -> Option<Obj> needs { Cocoa, std.sys.Env, std.sys.
 pub fn main() -> u8 {
     let args = provide { std.sys.Host } { std.os.args() }
     if args.contains("--settings") {
+        // The app is a menu bar app (LSUIElement): without this, its window opens behind
+        // the frontmost app, with no Dock icon to find it by.
+        provide { Cocoa, objc.Runtime } {
+            let app = Cocoa.shared_application(Cocoa.ns_application())
+            let _ = Cocoa.set_activation_policy(app, NS_APPLICATION_ACTIVATION_POLICY_REGULAR)
+            Cocoa.activate(app, true)
+        }
         return provide { std.sys.Host, ui.WindowHost } { settings_main() }
     }
     if args.contains("--slot") && args.len() >= 4 {

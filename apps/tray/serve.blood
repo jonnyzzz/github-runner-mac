@@ -36,6 +36,13 @@ pub struct Slot {
 
 pub fn logs_dir() -> str needs { std.sys.Env, std.sys.Fs } { "${root_dir()}/logs" }
 
+/// Creates logs/, readable by this user only: it holds the job history, the journal and
+/// the runners' logs.
+pub fn make_logs_dir(logs: str) needs { std.sys.Fs, std.sys.Process } {
+    let _ = std.sys.Fs.make_dir_all(logs) catch { std.sys.IoError { .. } => () }
+    let _ = command_output(["/bin/chmod", "700", logs.clone()])
+}
+
 pub fn now_secs() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }
 
 /// "YYYY-MM-DD HH:MM:SS" in local time.
@@ -268,7 +275,7 @@ pub fn serve_main(parent: u32) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     let root = root_dir()
     if root.is_empty() { return 1u8 }
     let logs = "$root/logs"
-    let _ = std.sys.Fs.make_dir_all(logs) catch { std.sys.IoError { .. } => () }
+    make_logs_dir(logs)
     let lock = std.sys.Fs.try_lock_path("$logs/serve.lock") catch { std.sys.IoError { .. } => .None }
     let held = match move lock {
         .Some(l) => l

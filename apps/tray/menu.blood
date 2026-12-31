@@ -94,12 +94,14 @@ priv fn cut(s: str, n: u64) -> str {
 pub fn menu_from(v: MenuView, when: |i64| -> str) -> Vec<MenuEntry> {
     let m: Vec<MenuEntry> = []
     let s = v.settings
-    if v.on { m.push(.Title { text: "Runner: on, serving ${s.repos.len()} repos" }) }
-    else if v.quitting { m.push(.Title { text: "Quitting: waiting for the jobs to finish" }) }
-    else { m.push(.Title { text: "Runner: off" }) }
+    let vms = if s.vm_count == 1 { "1 VM" } else { "${s.vm_count} VMs" }
+    // What it is doing.
+    if v.on { m.push(.Title { text: "Runner on · ${s.repos.len()} repositories · $vms" }) }
+    else if v.quitting { m.push(.Title { text: "Quitting once the running jobs finish" }) }
+    else { m.push(.Title { text: "Runner off" }) }
     if !v.error.is_empty() && !v.on { m.push(.Title { text: "⚠️ ${cut(v.error, 200)}" }) }
     if v.draining && v.on { m.push(.Title { text: "Finishing running jobs; no new ones start" }) }
-    m.push(.Title { text: "${s.vm_count} × VM: ${s.vm_cpu} CPU, ${s.vm_memory_gb} GB RAM, ${s.vm_disk_gb} GB disk, net ${s.network}" })
+    if !v.slots.is_empty() || v.on { m.push(.Sep) }
     for sl in v.slots {
         let repo = short_repo(sl.repo)
         if sl.state == "running" {
@@ -112,6 +114,7 @@ pub fn menu_from(v: MenuView, when: |i64| -> str) -> Vec<MenuEntry> {
         }
     }
     if v.slots.is_empty() && v.on { m.push(.Title { text: "Idle, waiting for jobs" }) }
+    // What it did, and its image.
     m.push(.Sep)
     m.push(.Sub { text: "Recent builds" })
     for b in v.builds {
@@ -126,14 +129,13 @@ pub fn menu_from(v: MenuView, when: |i64| -> str) -> Vec<MenuEntry> {
     if v.builds.is_empty() { m.push(.Title { text: "No builds yet" }) }
     m.push(.End)
     m.push(.Sub { text: "VM image" })
+    m.push(.Title { text: "Each job gets a fresh clone: ${s.vm_cpu} CPU, ${s.vm_memory_gb} GB RAM, ${s.vm_disk_gb} GB disk, ${s.network}" })
     let im = v.image
     if !im.busy.is_empty() {
         let doing = match im.busy { "check" => "Checking a fresh VM", "rebuild" => "Rebuilding the image from the base image", _ => "Updating the image" }
-        m.push(.Title { text: "$doing… ${human_duration(v.now - im.since)} (Open journal)" })
+        m.push(.Title { text: "$doing… ${human_duration(v.now - im.since)}" })
     } else if !im.result.is_empty() {
         m.push(.Title { text: "${if im.ok { "✅" } else { "❌" }} ${when(im.at)}  ${cut(im.result, 160)}" })
-    } else {
-        m.push(.Title { text: "Every job VM is a fresh clone of $GOLDEN_VM" })
     }
     m.push(.Sep)
     let image_actions = [(TAG_IMAGE_CHECK, "Check a fresh VM"), (TAG_IMAGE_UPDATE, "Update image (latest Actions runner)"), (TAG_IMAGE_REBUILD, "Rebuild from the base image…")]
@@ -141,14 +143,16 @@ pub fn menu_from(v: MenuView, when: |i64| -> str) -> Vec<MenuEntry> {
         if im.busy.is_empty() { m.push(.Action { tag: a.0, text: a.1.clone() }) } else { m.push(.Title { text: a.1.clone() }) }
     }
     m.push(.End)
+    // Control.
     m.push(.Sep)
     let stop = if v.slots.is_empty() { "Stop runner" } else { "Stop runner…" }
     m.push(.Action { tag: TAG_RUNNER, text: if v.on { stop } else { "Start runner" } })
-    m.push(.Action { tag: TAG_LOGIN, text: "Start at login" })
     m.push(.Action { tag: TAG_SETTINGS, text: "Settings…" })
+    m.push(.Sep)
     m.push(.Action { tag: TAG_JOURNAL, text: "Open journal" })
     m.push(.Action { tag: TAG_LOGS, text: "Open logs folder" })
     m.push(.Sep)
+    m.push(.Action { tag: TAG_LOGIN, text: "Start at login" })
     m.push(.Action { tag: TAG_QUIT, text: "Quit Runner Octopus" })
     m
 }
@@ -252,21 +256,22 @@ test "menu: a running build links to its job; recent builds in a submenu" {
         now: 3825,
     }
     let text = menu_text(menu_from(v, { t => "T$t" }))
-    assert text.contains("title\tRunner: on, serving 2 repos\n")
+    assert text.starts_with("title\tRunner on · 2 repositories · 2 VMs\nsep\nlink\t▶ r1")
     assert text.contains("link\t▶ r1 · build · 1h 02m\thttps://github.com/a/r1/actions/runs/1/job/2\n")
     assert text.contains("submenu\tRecent builds\nlink\t❌ T65  r2 · CI / test · 1m 05s\thttps://github.com/a/r2/actions/runs/3\nend\n")
     assert text.contains("action\t1\tStop runner…\n")
-    assert text.contains("submenu\tVM image\ntitle\t✅ T7  Check of a fresh VM passed\nsep\naction\t13\tCheck a fresh VM\n")
+    assert text.contains("submenu\tVM image\ntitle\tEach job gets a fresh clone: 4 CPU, 16 GB RAM, 120 GB disk, softnet\ntitle\t✅ T7  Check of a fresh VM passed\nsep\naction\t13\tCheck a fresh VM\n")
+    assert text.ends_with("sep\naction\t1\tStop runner…\naction\t5\tSettings…\nsep\naction\t6\tOpen journal\naction\t4\tOpen logs folder\nsep\naction\t3\tStart at login\naction\t9\tQuit Runner Octopus\n")
     assert badge_from(v) == "gr"
 }
 
 test "menu: off, with the reason; badge off" {
     let v = MenuView { on: false, quitting: false, draining: false, error: "softnet is not setuid root", settings: Settings { vm_count: 1 }, slots: [], builds: [], image: ImageView { busy: "update", since: 0, ok: false, result: "", at: 0 }, now: 70 }
     let text = menu_text(menu_from(v, { t => "" }))
-    assert text.contains("title\tRunner: off\ntitle\t⚠️ softnet is not setuid root\n")
+    assert text.starts_with("title\tRunner off\ntitle\t⚠️ softnet is not setuid root\nsep\nsubmenu\tRecent builds\n")
     assert text.contains("title\tNo builds yet\n") && text.contains("action\t1\tStart runner\n")
     assert badge_from(v) == "off"
-    assert text.contains("title\tUpdating the image… 1m 10s (Open journal)\nsep\ntitle\tCheck a fresh VM\n")
+    assert text.contains("title\tUpdating the image… 1m 10s\nsep\ntitle\tCheck a fresh VM\n")
     let idle = MenuView { on: true, quitting: false, draining: false, error: "", settings: Settings { vm_count: 1 }, slots: [], builds: [], image: ImageView { busy: "", since: 0, ok: false, result: "", at: 0 }, now: 0 }
     assert badge_from(idle) == "i"
 }

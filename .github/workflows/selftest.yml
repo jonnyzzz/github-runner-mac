@@ -3,7 +3,7 @@
 name: runner self-test
 on:
   push:
-    paths: [".github/workflows/selftest.yml", "bin/**", "guest/**", "lib/**"]
+    paths: [".github/workflows/selftest.yml", "guest/**", "apps/tray/slot.blood", "apps/tray/serve.blood", "apps/tray/github.blood"]
   workflow_dispatch:
     inputs:
       hold_seconds:
