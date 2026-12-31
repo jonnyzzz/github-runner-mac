@@ -9,21 +9,48 @@
 #   bin/dev-vm.sh stop | delete
 #
 # Counts against Apple's 2-VM limit; the dispatcher leaves that slot alone while it runs.
-source "$(dirname "$0")/../lib/common.sh"
-LOG_TAG=dev-vm
-require_tools
+# A development tool: the runner itself is the Runner Octopus app.
+set -euo pipefail
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+LOG_DIR="$ROOT_DIR/logs"
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+GOLDEN_VM=gh-runner-golden
 DEV_VM="${DEV_VM:-gh-runner-dev}"
-SHARE="/Volumes/My Shared Files/src"
+mkdir -p "$LOG_DIR"
+
+log() { printf '%s [dev-vm] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >&2; }
+die() { log "ERROR: $*"; exit 1; }
+command -v tart >/dev/null || die "Tart is not installed"
+vm_exists()  { tart list --format json | jq -e --arg n "$1" 'any(.[]; .Name == $n)' >/dev/null; }
+vm_running() { tart list --format json | jq -e --arg n "$1" 'any(.[]; .Name == $n and .State == "running")' >/dev/null; }
+
+# Headless, no host clipboard/audio/USB; the repo shared read-only. Detached from this
+# shell so the VM outlives the command. A start that dies within seconds is retried.
+boot() {
+  local attempt
+  for attempt in 1 2 3; do
+    nohup tart run --no-graphics --no-audio --no-clipboard --no-usb-accessories \
+      --dir "src:$ROOT_DIR:ro" "$DEV_VM" >>"$LOG_DIR/$DEV_VM.tart.log" 2>&1 </dev/null &
+    local pid=$!
+    sleep 5
+    kill -0 "$pid" 2>/dev/null && { disown "$pid" 2>/dev/null || true; return 0; }
+    sleep $((attempt * 5))
+  done
+  return 1
+}
+
+wait_for_agent() {
+  local deadline=$((SECONDS + 300))
+  until tart exec "$DEV_VM" /usr/bin/true >/dev/null 2>&1; do
+    (( SECONDS < deadline )) && vm_running "$DEV_VM" || return 1
+    sleep 3
+  done
+}
 
 start() {
   vm_exists "$DEV_VM" || { tart clone "$GOLDEN_VM" "$DEV_VM"; tart set "$DEV_VM" --random-mac; }
-  if ! vm_running "$DEV_VM"; then
-    # Detached from this shell so the VM outlives the command.
-    TART_RUN_FLAGS+=(--dir "src:$ROOT_DIR:ro")
-    boot_vm "$DEV_VM" "$LOG_DIR/$DEV_VM.tart.log" || die "dev VM failed to start"
-    disown "$TART_PID" 2>/dev/null || true
-  fi
-  wait_for_agent "$DEV_VM" || die "guest agent did not come up"
+  vm_running "$DEV_VM" || boot || die "dev VM failed to start"
+  wait_for_agent || die "guest agent did not come up"
   tart exec "$DEV_VM" /bin/bash -lc 'source ~/.zprofile 2>/dev/null
     export PATH="$HOME/.blood/bin:$HOME/.local/bin:$PATH"
     command -v blood >/dev/null || curl -fsSL https://blood-lang.org/install.sh | sh
@@ -50,5 +77,5 @@ case "${1:-}" in
   pull)   tart exec "$DEV_VM" /bin/cat "${2:?guest path}" >"${3:?host path}" ;;
   stop)   tart stop "$DEV_VM" ;;
   delete) tart stop "$DEV_VM" >/dev/null 2>&1 || true; tart delete "$DEV_VM" ;;
-  *)      sed -n '2,12p' "$0"; exit 1 ;;
+  *)      sed -n '2,11p' "$0"; exit 1 ;;
 esac

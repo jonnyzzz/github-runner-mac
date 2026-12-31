@@ -70,16 +70,23 @@ differences*).
 
 You need an Apple Silicon Mac, [Tart](https://github.com/openai/tart), and the GitHub
 CLI logged in (`gh auth login`). The app uses gh's token, so it never asks for one.
+Two commands run once in Terminal, because they need Homebrew or `sudo`; the app's menu
+shows each of them (⚠️) when it is missing:
 
 ```bash
-bin/setup-host.sh       # installs tart, pulls the macOS 15 image (~40 GB), builds the golden VM
-# Once, and again after each `brew upgrade softnet`: softnet keeps job VMs off your LAN and Tailscale.
+brew tap openai/tools && brew trust --formula openai/tools/softnet; brew install openai/tools/tart
+# Again after each `brew upgrade softnet`: softnet keeps job VMs off your LAN and Tailscale.
 sudo chown root "$(readlink -f "$(command -v softnet)")" && sudo chmod u+s "$(readlink -f "$(command -v softnet)")"
-bin/smoke-test.sh       # clone → boot → checks inside the guest → delete (no GitHub)
-bin/test-guard.sh       # the in-VM guard allows and denies correctly; a denial powers the VM off
 ```
 
-Then install the app (see [Install](#install)) and open **Settings…** from its menu:
+Then install the app (see [Install](#install)), and in its menu:
+
+1. **VM image > Update image** builds the golden VM: it pulls the macOS 15 base image
+   (~40 GB) the first time, installs the latest Actions runner and turns SSH off.
+2. **VM image > Check a fresh VM** clones it as a job would get it and checks it from
+   inside: macOS, the runner, internet, disk space, SSH off, what the VM can reach, and
+   the guard allowing and denying what it must (a denial powers the VM off).
+3. **Settings…**:
 
 <p align="center">
   <img src="docs/settings.png" width="480" alt="Runner Octopus Settings: 1 or 2 VMs, CPU, memory, disk, network, the repositories to serve, the allowed users">
@@ -130,7 +137,7 @@ Approve an external PR in its *Checks* tab or on the run page ("Approve and run"
 
 | Concern | What is done |
 |---|---|
-| Job code on the host | Never, and it can't: the Actions runner exists only in the VM image. The host runs only the app, `bin/`, `tart` and `gh`. Even the app is built and UI-tested in VMs. |
+| Job code on the host | Never, and it can't: the Actions runner exists only in the VM image. The host runs only the app and `tart`; the scripts in `guest/` are piped into VMs and run there. Even the app is built and UI-tested in VMs. |
 | Leftovers between jobs | Each job gets a fresh APFS clone of the golden VM, deleted afterwards. The VM namespace (`ghr-job-*`) is swept on start. |
 | Runner credentials | Single-use JIT config. It reaches the guest over stdin and goes into `ACTIONS_RUNNER_INPUT_JITCONFIG` (not argv). Leftover registrations are deleted, including offline ones after a crash. |
 | Host token | gh's, read at runtime. Used by the dispatcher (Blood's HTTP client, TLS by AWS-LC) and `gh`. Never passed to a VM, never logged. `logs/` is `chmod 700`. |
@@ -138,10 +145,10 @@ Approve an external PR in its *Checks* tab or on the run page ("Approve and run"
 | macOS permissions | None beyond a login item: no LaunchAgent, no background item, no Keychain or screen access of its own. |
 | VM ↔ VM / host | No shared folders, clipboard, audio or USB. SSH and Screen Sharing are disabled in the golden image, so one VM can't log into another with the image's `admin/admin`. Network: see below. |
 | Runaway jobs | `IDLE_TIMEOUT` with no job, `JOB_TIMEOUT` overall, bounded `tart exec`/`stop`, and verified deletion. |
-| Golden image updates | `bin/prepare-golden.sh` refreshes a *staging* clone (runner tarball checked against GitHub's SHA-256), validates it, and only then replaces the golden VM. |
+| Golden image updates | *Update image* refreshes a *staging* clone (runner tarball checked against GitHub's SHA-256), validates it, and only then replaces the golden VM. |
 
 The design was audited by Codex (OpenAI). Its findings were fixed in `32e218e` and
-`ffdd4b8`, among them a hook that had been installed empty. `bin/test-guard.sh` now
+`ffdd4b8`, among them a hook that had been installed empty. *Check a fresh VM* now
 covers the guard.
 
 **Network: softnet (the default).** With NAT (Settings > Network), a job VM can reach whatever the
@@ -149,7 +156,7 @@ host can: services on the host (`192.168.64.1`), your LAN, and your **Tailscale/
 networks** (verified: the tailnet's DNS `100.100.100.100` answers from a job VM). The VM also
 inherits the host's DNS search domain. Softnet limits VMs to the internet. It
 blocks the private ranges, plus `SOFTNET_BLOCK` (default: Tailscale's `100.64.0.0/10` and
-link-local). `bin/smoke-test.sh` prints what a VM can reach. Softnet runs as root through its
+link-local). *Check a fresh VM* logs what a VM can reach. Softnet runs as root through its
 setuid bit, which needs a one-time setup, repeated after every `brew upgrade softnet`:
 
 ```bash
@@ -157,8 +164,8 @@ sudo chown root "$(readlink -f "$(command -v softnet)")"
 sudo chmod u+s  "$(readlink -f "$(command -v softnet)")"
 ```
 
-In softnet mode, the dispatcher (its menu shows ⚠️ with the command) and `bin/smoke-test.sh` refuse to start without it, and
-the smoke test fails if a VM can reach the host or Tailscale. On this Mac, a job VM
+In softnet mode, the dispatcher (its menu shows ⚠️ with the command) and the VM image
+tasks refuse to start without it, and the check fails if a VM can reach Tailscale. On this Mac, a job VM
 reaches the internet but not `192.168.64.1` or `100.100.100.100`.
 
 ## Runner Octopus (menu bar app)
@@ -203,8 +210,8 @@ shasum -a 256 -c runner-octopus.zip.sha256 && ditto -x -k runner-octopus.zip /tm
 cd - && bin/install-app.sh "/tmp/ro/Runner Octopus.app"   # → ~/Applications, and starts it
 ```
 
-The app finds this checkout (for the guard hook in `guest/` and the golden VM scripts)
-through the path `install-app.sh` saves.
+The app finds this checkout (for `logs/` and the scripts in `guest/` that it pipes into
+VMs) through the path `install-app.sh` saves.
 
 ### Inside the app
 
@@ -216,6 +223,7 @@ through the path `install-app.sh` saves.
 | `apps/tray/github.blood` | GitHub REST client and the run and job filters (`pkg/http`, `tls.awslc`) |
 | `apps/tray/control.blood` | How the app starts, drains and stops the dispatcher |
 | `apps/tray/menu.blood` | What the menu and the status icon show (`runner-octopus --menu`, `--badge`) |
+| `apps/tray/image.blood` | The VM image submenu (`runner-octopus --image update\|rebuild\|check`) |
 | `apps/tray/settings.blood`, `settings_window.blood` | Settings and their window (Blood's `pkg/ui`) |
 
 All packages come from the Blood project (anomalyco). The app and the dispatcher share
@@ -240,8 +248,8 @@ For development, `bin/dev-vm.sh start` boots a persistent dev VM with Blood, and
 |---|---|
 | What is it doing | The menu; *Open journal*; `runner-octopus --menu` prints the menu |
 | Change repositories, users or VMs | Settings… (applied once running jobs finish) |
-| Update the golden image (new runner) | `bin/prepare-golden.sh` (`--rebuild` re-pulls the base image) |
-| Check the VM lifecycle | `bin/smoke-test.sh`, `bin/test-guard.sh` |
+| Update the golden image (new runner) | VM image > Update image (*Rebuild from the base image* pulls it again, and applies a new disk size) |
+| Check the VM lifecycle and the guard | VM image > Check a fresh VM (steps in the journal, details in `logs/image.log`) |
 | Check the repositories' approval policy | The journal: the dispatcher sets it on start, and logs which repositories it verified ("Fork PRs served") |
 
 At most 2 macOS VMs can run on one Mac, and that includes a running dev VM, which the
@@ -258,7 +266,7 @@ dispatcher counts.
   broke redvig's tests: Python's `HTTPServer` calls `socket.getfqdn()` when it starts. The
   same suite passes on macOS 15 (31/31), whose Homebrew bottles are built for macOS 15.
 - The base image has only ~7 GB free. The disk setting (default 120 GB) grows the golden disk.
-  `guest/refresh-guest.sh` grows the APFS container to fill it, and `bin/smoke-test.sh`
+  `guest/refresh-guest.sh` grows the APFS container to fill it, and *Check a fresh VM*
   fails below 30 GB free. A full disk shows up as odd test failures: servers that "did not
   start", or empty downloads.
 - The user is `admin`, with `/Users/runner` as a symlink to `/Users/admin`.
@@ -268,16 +276,16 @@ dispatcher counts.
 | Path | What |
 |---|---|
 | `apps/tray/` | Runner Octopus (Blood): the app, its dispatcher, Settings, icon, `demo/` (screenshot state, VM only) |
-| `bin/prepare-golden.sh`, `guest/refresh-guest.sh` | Build or refresh the golden VM (the guest part runs inside it) |
+| `guest/refresh-guest.sh` | Refreshes the golden VM, inside its staging clone |
+| `guest/check-guest.sh` | *Check a fresh VM*, inside the fresh clone |
 | `guest/job-started-hook.sh` | The guard inside each job VM |
 | `bin/install-app.sh` | Install a built app into ~/Applications and start it |
-| `bin/smoke-test.sh`, `bin/test-guard.sh` | VM lifecycle and guard tests (no GitHub) |
-| `bin/dev-vm.sh` | Persistent dev VM, used to build the app |
+| `bin/dev-vm.sh` | Persistent dev VM, used to build the app (development only) |
 | `docs/` | The README screenshots, from the *tray app* workflow |
 | `.github/workflows/` | `selftest.yml` (the runner), `tray.yml` (build + UI test of the app), `release.yml` |
 
-`config.env` (git-ignored) is what `bin/` reads; Settings keeps it in step with
-`settings.json` while those scripts remain.
+On first start, the app imports its settings from a `config.env` in the checkout, if one
+is there (what the shell scripts used before; git-ignored).
 
 Built with [Tart](https://github.com/openai/tart) (FSL-1.1-ALv2: internal use is fine) and
 [Cirrus Labs' macOS images](https://github.com/cirruslabs/macos-image-templates).

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Runs INSIDE the staging golden VM (piped in by bin/prepare-golden.sh). Never run on the host.
+# Runs INSIDE the staging golden VM (piped in by Runner Octopus: VM image > Update image). Never run on the host.
 set -euo pipefail
 RUNNER_DIR="${1:-$HOME/actions-runner}"
 source ~/.zprofile 2>/dev/null || true
