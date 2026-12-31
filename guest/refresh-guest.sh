@@ -44,7 +44,16 @@ if [[ -n "$store" ]]; then
 fi
 echo "[guest] disk: $(df -h / | awk 'NR==2 {print $4 " free of " $2}')"
 
-# 4. Leave no runner registration, work dir or history behind in the golden image.
+# 4. The VM's own name in /etc/hosts: macOS looks up "<hostname>.local" over mDNS first and
+#    waits 5 s for an answer that never comes, so every getfqdn() and every lookup of the
+#    machine's own name took 5 s. Both families: getaddrinfo() asks for IPv6 as well.
+h="$(scutil --get LocalHostName)"
+sudo -n sed -i '' '/# runner-octopus: own name$/d' /etc/hosts
+printf '127.0.0.1\t%s.local %s\t# runner-octopus: own name\n::1\t\t%s.local %s\t# runner-octopus: own name\n' "$h" "$h" "$h" "$h" | sudo -n tee -a /etc/hosts >/dev/null
+sudo -n dscacheutil -flushcache
+echo "[guest] /etc/hosts: $h.local -> 127.0.0.1"
+
+# 5. Leave no runner registration, work dir or history behind in the golden image.
 rm -rf "$RUNNER_DIR/_work" "$RUNNER_DIR/.runner" "$RUNNER_DIR/.credentials" "$RUNNER_DIR/.credentials_rsaparams" \
        "$RUNNER_DIR/_diag" ~/.runner-guard
 "$RUNNER_DIR/config.sh" --version >/dev/null

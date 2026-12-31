@@ -134,7 +134,8 @@ pub fn menu_from(v: MenuView, when: |i64| -> str) -> Vec<MenuEntry> {
     if v.builds.is_empty() { m.push(.Title { text: "No builds yet" }) }
     m.push(.End)
     m.push(.Sub { text: "VM image" })
-    m.push(.Title { text: "Each job gets a fresh clone: ${s.vm_cpu} CPU, ${s.vm_memory_gb} GB RAM, ${s.vm_disk_gb} GB disk, ${s.network}" })
+    let of = if v.image.os.is_empty() { "" } else { " of ${v.image.os}" }
+    m.push(.Title { text: "Each job gets a fresh clone$of: ${s.vm_cpu} CPU, ${s.vm_memory_gb} GB RAM, ${s.vm_disk_gb} GB disk, ${s.network}" })
     let im = v.image
     if !im.busy.is_empty() {
         let doing = match im.busy { "check" => "Checking a fresh VM", "rebuild" => "Rebuilding the image from the base image", _ => "Updating the image" }
@@ -176,6 +177,24 @@ pub fn badge_from(v: MenuView) -> str {
 
 // ---- reading the files ------------------------------------------------------------------
 
+/// A matrix job's name without this runner's own labels, at most two values:
+/// "cli (self-hosted, macOS, ARM64, tart, aarch64-apple-darwin, macos-arm64, …)" →
+/// "cli (aarch64-apple-darwin, macos-arm64, …)".
+pub fn short_job(job: str) -> str {
+    let p = job.split_once(" (") catch { std.NotFound { .. } => return job.clone() }
+    let inner = ""
+    for c in p.after.chars() { if c != ')' { inner.push_char(c) } }
+    let kept: Vec<str> = []
+    let more = false
+    for v in inner.split(",") {
+        let t = v.trim()
+        if t.is_empty() || has(RUNNER_LABELS, t) { continue }
+        if kept.len() < 2 { kept.push(t) } else { more = true }
+    }
+    if kept.is_empty() { return p.before.clone() }
+    "${p.before} (${std.text.join(kept, ", ")}${if more { ", …" } else { "" }})"
+}
+
 pub fn read_slots(logs: str) -> Vec<SlotLine> needs { std.sys.Fs } {
     let out: Vec<SlotLine> = []
     for n in 1..3 {
@@ -187,7 +206,7 @@ pub fn read_slots(logs: str) -> Vec<SlotLine> needs { std.sys.Fs } {
         let job = ""
         for line in log.lines() {
             let p = line.split_once("Running job: ") catch { std.NotFound { .. } => continue }
-            job = p.after.replace("\t", " ").trim()
+            job = short_job(p.after.replace("\t", " ").trim())
             break
         }
         let st = if !job.is_empty() { "running" } else if log.contains("Listening for Jobs") { "waiting" } else { "booting" }
@@ -267,6 +286,8 @@ test "menu: a running build links to its job; recent builds in a submenu" {
     assert text.contains("link\t▶ r1 · build · 1h 02m\thttps://github.com/a/r1/actions/runs/1/job/2\n")
     assert text.contains("submenu\tRecent builds\nlink\t❌ T65  r2 · CI / test · 1m 05s\thttps://github.com/a/r2/actions/runs/3\nend\n")
     assert text.contains("action\t1\tStop runner…\n")
+    assert short_job("cli (self-hosted, macOS, ARM64, tart, aarch64-apple-darwin, macos-arm64, bazel-bin/cli/redvig, ./...)") == "cli (aarch64-apple-darwin, macos-arm64, …)"
+    assert short_job("build") == "build" && short_job("test (macOS, tart)") == "test"
     assert text.contains("submenu\tVM image\ntitle\tEach job gets a fresh clone: 4 CPU, 16 GB RAM, 120 GB disk, softnet\ntitle\t✅ T7  Check of a fresh VM passed\nsep\naction\t13\tCheck a fresh VM\n")
     assert text.ends_with("sep\naction\t1\tStop runner…\naction\t5\tSettings…\nsep\naction\t6\tOpen journal\naction\t4\tOpen logs folder\nsep\naction\t3\tStart at login\naction\t9\tQuit Runner Octopus\n")
     assert badge_from(v) == "gr"

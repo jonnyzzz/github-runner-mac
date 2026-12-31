@@ -5,9 +5,11 @@
 /// Everything that runs in a VM is piped in from guest/; nothing of it runs on the host.
 namespace tray
 
-/// macOS 27. Its Homebrew binaries stall 35 s on every local-name lookup on Tart's NAT
-/// network, not on softnet (tested 2026-12-31): check-guest.sh times such a lookup.
-pub const BASE_IMAGE: str = "ghcr.io/cirruslabs/macos-golden-gate-base:latest"
+/// macOS 15. On macOS 27, from about a minute after boot, every local-name lookup of a
+/// binary built for it (all of Homebrew's) waits 35 s for a Local Network Privacy dialog
+/// nobody can answer, on any network; only root is exempt (tested 2026-12-31).
+/// check-guest.sh times such a lookup after the VM has been up for 90 s.
+pub const BASE_IMAGE: str = "ghcr.io/cirruslabs/macos-sequoia-base:latest"
 pub const STAGING_VM: str = "gh-runner-golden-staging"
 pub const CHECK_VM_PREFIX: str = "ghr-check-"
 priv const PULL_SECS: u64 = 4 * 3600
@@ -122,6 +124,8 @@ pub fn prepare_golden(rebuild: bool, log: str) -> str needs { std.sys.Env, std.s
     if vm_exists(GOLDEN_VM) && !run_logged([tart.clone(), "delete", GOLDEN_VM], log, 120) { remove_vm(STAGING_VM); return "could not delete the old golden VM" }
     if !run_logged([tart, "rename", STAGING_VM, GOLDEN_VM], log, 60) { return "could not rename $STAGING_VM to $GOLDEN_VM" }
     journal("image", "Golden VM $GOLDEN_VM is ready (from $source)")
+    // Its macOS is known again after the next check.
+    remove_file("${logs_dir()}/image.os")
     ""
 }
 
@@ -155,7 +159,20 @@ pub fn check_vm(log: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Proces
         if !m.is_empty() { return m }
         journal("image", "Guard denied ${c.2}, and the VM powered off")
     }
+    let os = guest_os(read_or_empty(log))
+    if !os.is_empty() { let _ = std.sys.write_text("${logs_dir()}/image.os", "$os\n") catch { std.sys.IoError { .. } => () } }
     ""
+}
+
+/// "macOS 27.3" from the last "[check] guest: macOS 27.3 arm64, …" line of a check, or "".
+pub fn guest_os(log: str) -> str {
+    let found = ""
+    for line in log.lines() {
+        let p = line.split_once("[check] guest: ") catch { std.NotFound { .. } => continue }
+        let w = p.after.split(" ")
+        found = "${w.get_cloned(0) ?? ""} ${w.get_cloned(1) ?? ""}".trim()
+    }
+    found
 }
 
 /// Clones the golden VM as `vm` and boots it; its `tart run` once the guest agent answers.
@@ -211,7 +228,7 @@ pub fn remove_vm(vm: str) needs { std.sys.Fs, std.sys.Process } {
 }
 
 /// What the menu shows about the image: "" when nothing ran yet.
-pub struct ImageView { pub busy: str, pub since: i64, pub ok: bool, pub result: str, pub at: i64 }
+pub struct ImageView { pub busy: str, pub since: i64, pub ok: bool, pub result: str, pub at: i64, pub os: str = "" }
 
 pub fn image_view(logs: str) -> ImageView needs { std.sys.Fs, std.sys.Process } {
     let st = read_or_empty("$logs/image.state").trim().split("\t")
@@ -225,5 +242,11 @@ pub fn image_view(logs: str) -> ImageView needs { std.sys.Fs, std.sys.Process } 
         ok: (r.get_cloned(0) ?? "") == "ok",
         result: r.get_cloned(3) ?? "",
         at: std.num.parse_i64(r.get_cloned(2) ?? "0") ?? 0,
+        os: read_or_empty("$logs/image.os").trim(),
     }
+}
+
+test "the macOS of the image, from the check's log" {
+    assert guest_os("x\n[check] guest: macOS 15.7.7 arm64, model VirtualMac2,1\n[check] guest: macOS 27.3 arm64, model VirtualMac2,1\n") == "macOS 27.3"
+    assert guest_os("[image] nothing checked\n") == ""
 }

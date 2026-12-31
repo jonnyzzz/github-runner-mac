@@ -137,6 +137,7 @@ pub fn draw_settings(st: SettingsState, mut v: ui.View<SettingsMsg>) {
                 v.text_box("net-l", "Network", .Fixed(150.0), .Hug, ui.StyleId.none())
                 ui.kit.segments(mut v, "net-s", NETWORK_LABELS, if st.s.network == "nat" { 1 } else { 0 }, 380.0, if st.dark { .Dark } else { .Light }) { i => SettingsMsg.Network(i) }
             }
+            if st.s.network == "nat" { v.text("nat-note", "With NAT, job VMs can reach this Mac, your LAN and your VPN.", muted) }
             v.text("usage", usage_line(st), muted)
         }
         v.col("repos", ui.Box { gap: 8.0, style: card, h: .Fill }) { mut v =>

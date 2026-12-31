@@ -38,8 +38,8 @@ CLI logged in (`gh auth login`); the app uses gh's token, so it never asks for o
 
 2. **Clone this repository and install the app** from the latest release ([Install](#install)).
    The app uses the checkout for its logs and for the scripts it pipes into VMs.
-3. **VM image > Update image** in its menu builds the VM image: it downloads the macOS 27
-   base image (~40 GB) the first time, installs the latest Actions runner and turns SSH off.
+3. **VM image > Update image** in its menu builds the VM image: it downloads the macOS 15
+   base image (~25 GB) the first time, installs the latest Actions runner and turns SSH off.
 4. **VM image > Check a fresh VM** clones the image as a job would get it and checks it
    from inside: macOS, the runner, internet, disk space, SSH off, what the VM can reach,
    and the guard (below).
@@ -95,9 +95,10 @@ job must ask for the `tart` label, and all its labels must be among
 `self-hosted, macOS, ARM64, tart`. In a matrix, put the label list in the matrix value, for
 example `runner: [self-hosted, macOS, ARM64, tart]` with `runs-on: ${{ matrix.runner }}`.
 
-The VM is `ghcr.io/cirruslabs/macos-golden-gate-base`: **macOS 27**, newer than GitHub's
-`macos-15` fallback, with Apple Silicon, 4 CPUs, 16 GB and a 120 GB disk (about 70 GB free) by
-default; Homebrew,
+The VM is `ghcr.io/cirruslabs/macos-sequoia-base`: **macOS 15**, like GitHub's `macos-15`
+fallback (why not macOS 27: see
+[Known differences](#known-differences-from-github-hosted-macos-runners)), with Apple Silicon,
+4 CPUs, 16 GB and a 120 GB disk (about 85 GB free) by default; Homebrew,
 git, gh, jq, Python and the Xcode **Command Line Tools**, but **no Xcode.app** (see
 [Known differences](#known-differences-from-github-hosted-macos-runners)).
 
@@ -133,7 +134,7 @@ dispatcher as its own child process, and "Start at login" is an ordinary login i
   └──────────────▲───────────────────┘◄─────────────────┤        1. JIT config (one job only)     │
                  │ exactly one job                      │        2. tart clone golden → ghr-job-… │
   ┌──────────────┴───────────────────────────┐          │        3. tart run (headless)           │
-  │ VM ghr-job-1-…  (macOS 27 guest)         │◄─────────┤        4. install + verify the guard    │
+  │ VM ghr-job-1-…  (macOS 15 guest)         │◄─────────┤        4. install + verify the guard    │
   │   the Actions runner lives only here     │          │        5. tart exec: runner, one job    │
   │   guard hook re-checks the run first     │          │        6. record the build, delete VM   │
   │   job steps run HERE, never on the host  │          │ golden VM gh-runner-golden: only cloned │
@@ -194,8 +195,7 @@ covers the guard.
 **Network: softnet (the default).** With NAT (Settings > Network), a job VM can reach whatever the
 host can: services on the host (`192.168.64.1`), your LAN, and your **Tailscale/VPN
 networks** (verified: the tailnet's DNS `100.100.100.100` answers from a job VM). The VM also
-inherits the host's DNS search domain, and on macOS 27 its local-name lookups stall (see
-*Known differences*). Softnet limits VMs to the internet. It
+inherits the host's DNS search domain. Softnet limits VMs to the internet. It
 blocks the private ranges, plus `SOFTNET_BLOCK` (default: Tailscale's `100.64.0.0/10` and
 link-local). *Check a fresh VM* logs what a VM can reach. Softnet runs as root through its
 setuid bit, which needs a one-time setup, repeated after every `brew upgrade softnet`:
@@ -303,14 +303,18 @@ dispatcher counts.
 
 - No Xcode.app, only the Command Line Tools. Add Xcode with a `macos-runner:<os>` or
   `macos-<os>-xcode:N` base image (much larger), or install it in `guest/refresh-guest.sh`.
-- **macOS 27 needs softnet.** On Tart's NAT network, every lookup of a *local* name from a
-  binary built for macOS 27 (all of Homebrew's) stalls for 35 s: the machine's hostname, or
-  a reverse lookup of `127.0.0.1`. Internet names resolve normally, and binaries built for
-  older macOS (system Python, Node) are not affected. It broke redvig's tests: Python's
-  `HTTPServer` calls `socket.getfqdn()` when it starts. In the same VM on softnet the
-  lookups take 0.01 s (tested 2026-12-31), so with the default network there is no stall.
-  *Check a fresh VM* times such a lookup and fails at 5 s. With NAT, consider
-  `macos-sequoia-base` (macOS 15) as `BASE_IMAGE` in `apps/tray/image.blood`.
+- **Jobs run macOS 15, not macOS 27.** On macOS 27, from about a minute after boot, every
+  lookup of a *local* name (the machine's hostname, a reverse lookup of `127.0.0.1`) by a
+  binary built for macOS 27, which is all of Homebrew's, waits 35 s: macOS's Local Network
+  Privacy holds it for a consent dialog that nobody in a VM can answer. Its log says
+  `Local network access to query(...) policy 'pending'`. It happens on any network, and
+  `/etc/hosts`, other DNS servers, a daemon, Terminal or SSH do not help; only root is
+  exempt, and Apple offers no switch for it (tested 2026-12-31). It broke redvig's tests:
+  Python's `HTTPServer` calls `socket.getfqdn()` when it starts.
+- macOS 15 has a smaller one: looking up its own `<name>.local` waited 5 s for an mDNS
+  answer. `guest/refresh-guest.sh` writes the name into `/etc/hosts`, so it takes 0.01 s.
+  *Check a fresh VM* waits until the VM has been up for 90 s, then times such a lookup and
+  fails at 5 s.
 - The base image has only ~7 GB free. The disk setting (default 120 GB) grows the golden disk.
   `guest/refresh-guest.sh` grows the APFS container to fill it, and *Check a fresh VM*
   fails below 30 GB free. A full disk shows up as odd test failures: servers that "did not

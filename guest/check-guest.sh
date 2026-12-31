@@ -33,13 +33,17 @@ if [[ "$NET_MODE" == softnet && "$(reach 100.100.100.100 53)" == reachable ]]; t
 # with Tart's NAT network each one stalls 35 s, which breaks test servers (getfqdn()).
 py="$(brew --prefix 2>/dev/null)/bin/python3"
 if [ -x "$py" ]; then
+  # Local Network Privacy starts holding lookups about a minute after boot: measure after it.
+  boot="$(sysctl -n kern.boottime | awk -F'[ ,]+' '{print $4}')"
+  up=$(( $(date +%s) - boot ))
+  [ "$up" -ge 90 ] || sleep $(( 90 - up ))
   secs="$("$py" -c 'import socket, time
 s = time.time()
 try: socket.getaddrinfo(socket.gethostname(), 80); socket.getfqdn()
 except OSError: pass
 print(int(time.time() - s))')"
   echo "[check] local-name lookup (Homebrew python): ${secs}s"
-  [ "$secs" -lt 5 ] || fail "local-name lookups stall ${secs}s (on macOS 27 this happens with the NAT network: use softnet)"
+  [ "$secs" -lt 5 ] || fail "local-name lookups stall ${secs}s (Local Network Privacy holds them on macOS 27: use a macOS 15 base image)"
 fi
 
 # guard CASE EXPECT ACTOR EVENT HEAD_REPO FORK_OK: the hook as the runner starts it.
