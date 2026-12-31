@@ -167,6 +167,17 @@ pub fn slot_view(logs: str, n: u64) -> SlotView needs { std.sys.Fs } {
 /// the runner waits for a job, or took one the census doesn't show it on (GitHub lists a
 /// job as queued for a few seconds after a runner took it). A slot whose runner the
 /// census shows on a job, or whose single-use runner is done, accounts for nothing.
+/// The runner names of the slots that are running now (each slot writes its state file
+/// before it registers its runner).
+pub fn live_runners(logs: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for n in 1..3 {
+        let r = slot_view(logs, n).runner
+        if !r.is_empty() { out.push(r) }
+    }
+    out
+}
+
 pub fn pending(views: [SlotView], census: Census) -> u64 {
     let n: u64 = 0
     for v in views {
@@ -371,6 +382,8 @@ fn run_loop(root: str, s: Settings, gh: Gh, parent: u32) -> u8 needs { std.sys.E
                 gate.push("$r=$ok")
                 let stale = stale_runners(gh, r, runner_prefix) catch { GhError { .. } => [] }
                 for x in stale {
+                    // A slot's runner shows as offline until its VM has booted: not stale.
+                    if has(live_runners(logs), x.name) { continue }
                     let _ = delete_runner(gh, r, x.id) catch { GhError { .. } => () }
                     journal("dispatcher", "[$r] Removed stale runner registration ${x.id}")
                 }
