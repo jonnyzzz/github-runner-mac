@@ -1,0 +1,197 @@
+/// The golden VM every job VM is cloned from, and the check of a fresh clone:
+/// `runner-octopus --image update|rebuild|check`, started from the menu's VM image
+/// submenu. Only one runs at a time (logs/image.lock); while it runs, logs/image.state
+/// says what it is doing, and logs/image.result keeps the outcome for the menu.
+/// Everything that runs in a VM is piped in from guest/; nothing of it runs on the host.
+namespace tray
+
+pub const BASE_IMAGE: str = "ghcr.io/cirruslabs/macos-sequoia-base:latest"
+pub const STAGING_VM: str = "gh-runner-golden-staging"
+pub const CHECK_VM_PREFIX: str = "ghr-check-"
+priv const PULL_SECS: u64 = 4 * 3600
+priv const REFRESH_SECS: u64 = 1800
+
+/// "update" (latest Actions runner in the current golden VM), "rebuild" (from
+/// BASE_IMAGE, pulled again) or "check".
+pub fn image_main(what: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let logs = logs_dir()
+    let _ = std.sys.Fs.make_dir_all(logs) catch { std.sys.IoError { .. } => () }
+    let lock = std.sys.Fs.try_lock_path("$logs/image.lock") catch { std.sys.IoError { .. } => .None }
+    let held = match move lock {
+        .Some(l) => l
+        .None => { journal("image", "Another VM image task is running"); return 1u8 }
+    }
+    let started = now_secs()
+    // Leftovers of a task that crashed (this one holds the lock).
+    for v in tart_vms() { if v.Name == STAGING_VM || v.Name.starts_with(CHECK_VM_PREFIX) { remove_vm(v.Name) } }
+    let _ = std.sys.write_text("$logs/image.state", "$what\t$started\t${std.os.current_pid()}\n") catch { std.sys.IoError { .. } => () }
+    let log = "$logs/image.log"
+    let _ = std.sys.write_text(log, "") catch { std.sys.IoError { .. } => () }
+    let msg = if what == "check" { check_vm(log) } else { prepare_golden(what == "rebuild", log) }
+    let ok = msg.is_empty()
+    let label = if what == "check" { "Check of a fresh VM" } else if what == "rebuild" { "Rebuild of the VM image" } else { "Update of the VM image" }
+    let text = if ok { "$label passed" } else { "$label failed: $msg" }
+    journal("image", if ok { text } else { "$text (see logs/image.log)" })
+    let _ = std.sys.write_text("$logs/image.result", "${if ok { "ok" } else { "fail" }}\t$what\t${now_secs()}\t$text\n") catch { std.sys.IoError { .. } => () }
+    remove_file("$logs/image.state")
+    // A dispatcher that gave up for want of a golden VM starts again soon.
+    if ok && read_or_empty("$logs/serve.error").contains("golden VM") { remove_file("$logs/serve.error") }
+    held.release()
+    if ok { 0u8 } else { 1u8 }
+}
+
+/// Runs a host command (tart) with its output in `log`; true when it exits 0 in time.
+pub fn run_logged(argv: Vec<str>, log: str, secs: u64) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(argv.get_cloned(0) ?? "false")
+    let rest: Vec<str> = []
+    for i in 1..argv.len() { rest.push(argv[i].clone()) }
+    cmd.args = rest
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: log.clone(), append: true }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: false }
+    let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => return false }
+    reap(move child, secs) == 0
+}
+
+/// Pipes `script` (a file under guest/) into bash inside `vm`, with `args`.
+priv fn guest_script(vm: str, script: str, args: [str], log: str, secs: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let body = std.sys.Fs.read(script) catch { std.sys.IoError { .. } => return false }
+    let cmd = std.sys.command(tart_path())
+    let a: Vec<str> = ["exec", "-i", vm.clone(), "/bin/bash", "-s", "--"]
+    for x in args { a.push(x.clone()) }
+    cmd.args = a
+    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .File { path: log.clone(), append: true }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: false }
+    let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => return false }
+    let _ = child.write_all(body) catch { std.sys.IoError { .. } => () }
+    child.close_stdin()
+    reap(move child, secs) == 0
+}
+
+pub fn vm_exists(name: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    for v in tart_vms() { if v.Name == name { return true } }
+    false
+}
+
+/// Why a task that needs a VM of its own can't start now, or "".
+priv fn vm_room(s: Settings) -> str needs { std.sys.Fs, std.sys.Process } {
+    if command_output([tart_path(), "--version"]).is_empty() { return "Tart is not installed. Run once in Terminal: $TART_INSTALL" }
+    if s.network == "softnet" && !softnet_ready() { return "softnet is not setuid root; run once in Terminal: $SOFTNET_SETUP" }
+    let running: u64 = 0
+    for v in tart_vms() { if v.State == "running" { running += 1 } }
+    if running >= HOST_VM_LIMIT { return "both VM slots are busy (macOS runs at most 2 VMs); try again when a job ends" }
+    ""
+}
+
+/// Builds the golden VM in a staging VM and swaps it in only when complete, so a failed
+/// refresh leaves the live golden VM as it was. "" when it worked, else why not.
+pub fn prepare_golden(rebuild: bool, log: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let s = load_settings()
+    let why = vm_room(s)
+    if !why.is_empty() { return why }
+    let tart = tart_path()
+    let root = root_dir()
+    let source = if rebuild || !vm_exists(GOLDEN_VM) { BASE_IMAGE } else { GOLDEN_VM }
+    if source == BASE_IMAGE {
+        journal("image", "Pulling $BASE_IMAGE (tens of GB the first time)")
+        if !run_logged([tart.clone(), "pull", BASE_IMAGE], log, PULL_SECS) { return "tart pull $BASE_IMAGE failed" }
+    }
+    remove_vm(STAGING_VM)
+    journal("image", "Cloning $source -> $STAGING_VM")
+    if !run_logged([tart.clone(), "clone", source.clone(), STAGING_VM], log, 600) { return "tart clone failed" }
+    let set_ok = run_logged([tart.clone(), "set", STAGING_VM, "--cpu", "${s.vm_cpu}", "--memory", "${s.vm_memory_gb * 1024}"], log, 60)
+        && run_logged([tart.clone(), "set", STAGING_VM, "--disk-size", "${s.vm_disk_gb}"], log, 60)
+    if !set_ok { remove_vm(STAGING_VM); return "tart set failed (a disk can grow but not shrink)" }
+    journal("image", "Booting $STAGING_VM to refresh the guest")
+    let child = match boot_vm("image", STAGING_VM, s.network, log) {
+        .Some(c) => c
+        .None => { remove_vm(STAGING_VM); return "the VM did not start" }
+    }
+    if !wait_for_agent(STAGING_VM, mut child) {
+        child.abort(); remove_vm(STAGING_VM); return "the guest agent did not come up"
+    }
+    if !guest_script(STAGING_VM, "$root/guest/refresh-guest.sh", [GUEST_RUNNER_DIR], log, REFRESH_SECS) {
+        let _ = run_for([tart.clone(), "stop", "--timeout", "30", STAGING_VM], 60)
+        let _ = reap(move child, 60)
+        remove_vm(STAGING_VM)
+        return "the refresh inside the VM failed; the golden VM was not changed"
+    }
+    journal("image", "Shutting down $STAGING_VM")
+    let _ = run_for([tart.clone(), "stop", "--timeout", "60", STAGING_VM], 120)
+    let _ = reap(move child, 60)
+    // Promote. A slot cloning in this instant fails and its job is picked up again.
+    if vm_exists(GOLDEN_VM) && !run_logged([tart.clone(), "delete", GOLDEN_VM], log, 120) { remove_vm(STAGING_VM); return "could not delete the old golden VM" }
+    if !run_logged([tart, "rename", STAGING_VM, GOLDEN_VM], log, 60) { return "could not rename $STAGING_VM to $GOLDEN_VM" }
+    journal("image", "Golden VM $GOLDEN_VM is ready (from $source)")
+    ""
+}
+
+/// Clones the golden VM as a job would get it, checks it from inside (guest/check-guest.sh),
+/// then the guard: allowed cases inside the script, and a denied event last, which must
+/// power the VM off. "" when everything passed, else what failed.
+pub fn check_vm(log: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let s = load_settings()
+    let why = vm_room(s)
+    if !why.is_empty() { return why }
+    if !vm_exists(GOLDEN_VM) { return "the golden VM $GOLDEN_VM is missing (Update image)" }
+    let tart = tart_path()
+    let root = root_dir()
+    let vm = "$CHECK_VM_PREFIX${compact_stamp(now_secs())}"
+    let t0 = now_secs()
+    if !run_logged([tart.clone(), "clone", GOLDEN_VM, vm.clone()], log, 600) { return "tart clone failed" }
+    let _ = run_logged([tart.clone(), "set", vm.clone(), "--random-mac"], log, 60)
+    let child = match boot_vm("image", vm, s.network, log) {
+        .Some(c) => c
+        .None => { remove_vm(vm); return "the VM did not start" }
+    }
+    if !wait_for_agent(vm, mut child) { child.abort(); remove_vm(vm); return "the guest agent did not come up" }
+    journal("image", "Fresh VM $vm up in ${now_secs() - t0}s; checking it from inside")
+    let user = s.allowed_users.get_cloned(0) ?? "nobody"
+    let msg = if !install_guard(root, vm) { "the guard hook was not installed intact" }
+        else if !guest_script(vm, "$root/guest/check-guest.sh", [GUEST_RUNNER_DIR, s.network.clone(), GUEST_HOOK, user.clone()], log, 300) { "a check inside the VM failed" }
+        else { deny_powers_off(vm, user, mut child) }
+    let _ = run_for([tart.clone(), "stop", "--timeout", "10", vm.clone()], 30)
+    let _ = reap(move child, 30)
+    remove_vm(vm)
+    msg
+}
+
+/// A pull_request_target job must be denied, and the denial must power the VM off.
+priv fn deny_powers_off(vm: str, user: str, mut child: std.sys.IoChild) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let script = "echo '{}' >/tmp/event.json; /usr/bin/env -i HOME=\"$$HOME\" PATH=/usr/bin:/bin GITHUB_TRIGGERING_ACTOR=\"$$1\" GITHUB_EVENT_NAME=pull_request_target GITHUB_REPOSITORY=owner/repo GITHUB_EVENT_PATH=/tmp/event.json GITHUB_RUN_ID=42 RUNNER_ALLOWED_ACTORS=\"$$1\" RUNNER_ALLOW_APPROVED_FORK_PRS=false /bin/bash --noprofile --norc -e -o pipefail \"$$2\" >/dev/null 2>&1; echo \"rc=$$?\""
+    let out = run_for([tart_path(), "exec", vm.clone(), "/bin/bash", "-c", script, "_", user.clone(), GUEST_HOOK], 60) ?? ""
+    if out.contains("rc=0") { return "the guard allowed a pull_request_target job" }
+    let deadline = now_secs() + 60
+    while now_secs() < deadline {
+        let gone = child.try_wait() catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+        if gone.is_some() { return "" }
+        std.time.sleep(std.time.seconds(2))
+    }
+    "a denied job did not power the VM off"
+}
+
+/// Stops and deletes one of the image tasks' VMs (never the golden VM or a job VM).
+pub fn remove_vm(vm: str) needs { std.sys.Fs, std.sys.Process } {
+    if vm != STAGING_VM && !vm.starts_with(CHECK_VM_PREFIX) { return }
+    let tart = tart_path()
+    for _ in 0..3 {
+        if !vm_exists(vm) { return }
+        let _ = run_for([tart.clone(), "stop", "--timeout", "10", vm.clone()], 30)
+        let _ = run_for([tart.clone(), "delete", vm.clone()], 60)
+    }
+}
+
+/// What the menu shows about the image: "" when nothing ran yet.
+pub struct ImageView { pub busy: str, pub since: i64, pub ok: bool, pub result: str, pub at: i64 }
+
+pub fn image_view(logs: str) -> ImageView needs { std.sys.Fs, std.sys.Process } {
+    let st = read_or_empty("$logs/image.state").trim().split("\t")
+    let r = read_or_empty("$logs/image.result").trim().split("\t")
+    // A task that crashed leaves its state file: busy only while its process lives.
+    let pid = st.get_cloned(2) ?? ""
+    let alive = !pid.is_empty() && command_output(["/bin/ps", "-o", "command=", "-p", pid]).contains(" --image ")
+    ImageView {
+        busy: if alive { st.get_cloned(0) ?? "" } else { "" },
+        since: std.num.parse_i64(st.get_cloned(1) ?? "0") ?? 0,
+        ok: (r.get_cloned(0) ?? "") == "ok",
+        result: r.get_cloned(3) ?? "",
+        at: std.num.parse_i64(r.get_cloned(2) ?? "0") ?? 0,
+    }
+}

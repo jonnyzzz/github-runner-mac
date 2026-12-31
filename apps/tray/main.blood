@@ -248,6 +248,17 @@ pub fn act(this: std.ffi.Ptr<u8>, cmd: objc.ObjcSel, sender: Obj) {
                     let _ = Cocoa.open_url(Cocoa.shared_workspace(Cocoa.ns_workspace()), url)
                 }
             }
+        } else if tag == TAG_IMAGE_CHECK {
+            start_image("check")
+        } else if tag == TAG_IMAGE_UPDATE {
+            start_image("update")
+        } else if tag == TAG_IMAGE_REBUILD {
+            let info = "This pulls $BASE_IMAGE again (tens of GB) and builds the golden VM from it, with the CPU, memory and disk from Settings. Jobs keep running from the current image until the new one is ready. Update only installs the latest Actions runner into the current image."
+            match ask("Rebuild the VM image from the base image?", info, "Rebuild", "Update instead") {
+                0 => start_image("rebuild")
+                1 => start_image("update")
+                _ => ()
+            }
         } else if tag == TAG_LOGS {
             open_path(logs_dir(), "")
         } else if tag == TAG_JOURNAL {
@@ -419,6 +430,11 @@ pub fn main() -> u8 {
         }
         provide { std.sys.Host } { let _ = std.sys.Stdio.write_out(text) catch { std.sys.IoError { .. } => () } }
         return 0u8
+    }
+    if args.contains("--image") {
+        let what = args.get_cloned(1) ?? ""
+        if what != "update" && what != "rebuild" && what != "check" { return 2u8 }
+        return provide { std.sys.Host } { image_main(what) }
     }
     if args.contains("--serve") {
         let parent = std.num.parse_u32(args.get_cloned(1) ?? "0") ?? 0u32

@@ -13,9 +13,9 @@ rm -rf "$OUT" && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 blood pkg lock >/dev/null
 # Not `blood check` on the whole package: pkg/objc's class builder needs std.Unsafe,
 # which a dependency may not hold, and main.blood doesn't use it.
-blood check main.blood settings.blood settings_window.blood github.blood serve.blood control.blood slot.blood menu.blood
+blood check main.blood settings.blood settings_window.blood github.blood serve.blood control.blood slot.blood menu.blood image.blood
 # blood test exits non-zero for those objc refusals too: fail only on our own.
-tests="$(blood test settings.blood settings_window.blood github.blood serve.blood slot.blood menu.blood 2>&1 || true)"
+tests="$(blood test settings.blood settings_window.blood github.blood serve.blood slot.blood menu.blood image.blood 2>&1 || true)"
 echo "$tests" | tail -1
 if ! grep -q ' failed=0 ' <<<"$tests" || grep '^refused ' <<<"$tests" | grep -qv '^refused objc\.'; then
   echo "$tests"; exit 1

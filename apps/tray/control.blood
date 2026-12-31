@@ -39,6 +39,16 @@ pub fn self_exe() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if file_exists(exe) { exe } else { "" }
 }
 
+/// Starts `runner-octopus --image WHAT` (image.blood) in the background; its progress
+/// goes to the journal.
+pub fn start_image(what: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let exe = self_exe()
+    if exe.is_empty() { return }
+    let logs = logs_dir()
+    let _ = std.sys.Fs.make_dir_all(logs) catch { std.sys.IoError { .. } => () }
+    let _ = command_output(["/bin/bash", "-c", "\"$1\" --image \"$2\" </dev/null >>\"$3\" 2>&1 &", "_", exe, what.clone(), "$logs/journal.log"])
+}
+
 pub fn start_serve() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let me = std.os.current_pid()
     let exe = self_exe()

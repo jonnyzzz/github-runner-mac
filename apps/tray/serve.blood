@@ -20,9 +20,11 @@ priv const TICK_SECS: i64 = 2
 /// Fork-PR gate and stale-registration sweep.
 priv const MAINTENANCE_SECS: i64 = 600
 /// Apple allows 2 macOS VMs per Mac.
-priv const HOST_VM_LIMIT: u64 = 2
+pub const HOST_VM_LIMIT: u64 = 2
 pub const GOLDEN_VM: str = "gh-runner-golden"
-priv const SOFTNET_SETUP: str = "sudo chown root \"$(readlink -f \"$(command -v softnet)\")\" && sudo chmod u+s \"$(readlink -f \"$(command -v softnet)\")\""
+/// Tart moved from cirruslabs to openai; its tap must be trusted for softnet.
+pub const TART_INSTALL: str = "brew tap openai/tools && brew trust --formula openai/tools/softnet; brew install openai/tools/tart"
+pub const SOFTNET_SETUP: str = "sudo chown root \"$(readlink -f \"$(command -v softnet)\")\" && sudo chmod u+s \"$(readlink -f \"$(command -v softnet)\")\""
 
 /// A slot: one `runner-octopus --slot` process and the job VM it owns.
 pub struct Slot {
@@ -254,10 +256,10 @@ pub fn preflight(s: Settings) -> str needs { std.sys.Fs, std.sys.Process } {
     if s.repos.is_empty() { return "No repositories selected (Settings…)" }
     if s.allowed_users.is_empty() { return "No allowed users (Settings…)" }
     if s.vm_count < 1 || s.vm_count > 2 { return "VMs must be 1 or 2 (Settings…)" }
-    if command_output([tart_path(), "--version"]).is_empty() { return "Tart is not installed: brew install cirruslabs/cli/tart" }
+    if command_output([tart_path(), "--version"]).is_empty() { return "Tart is not installed. Run once in Terminal: $TART_INSTALL" }
     let golden = false
     for v in tart_vms() { if v.Name == GOLDEN_VM { golden = true } }
-    if !golden { return "The golden VM $GOLDEN_VM is missing: run bin/prepare-golden.sh" }
+    if !golden { return "The golden VM $GOLDEN_VM is missing: VM image > Update image, in the menu" }
     if s.network == "softnet" && !softnet_ready() { return "softnet is not setuid root (a Homebrew upgrade resets it). Run once in Terminal: $SOFTNET_SETUP" }
     ""
 }

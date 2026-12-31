@@ -14,8 +14,8 @@
 /// per build). The dispatcher asks a slot to end its job now with logs/slot-N.stop.
 namespace tray
 
-priv const GUEST_RUNNER_DIR: str = "/Users/admin/actions-runner"
-priv const GUEST_HOOK: str = "/Users/admin/.runner-guard/job-started.sh"
+pub const GUEST_RUNNER_DIR: str = "/Users/admin/actions-runner"
+pub const GUEST_HOOK: str = "/Users/admin/.runner-guard/job-started.sh"
 priv const BOOT_TIMEOUT_SECS: i64 = 300
 /// No job within this long: the VM goes. A job may run this long in all.
 priv const IDLE_TIMEOUT_SECS: i64 = 600
@@ -156,7 +156,7 @@ pub fn append_line(path: str, line: str) needs { std.sys.Fs } {
     let _ = std.sys.Fs.close(fd) catch { std.sys.IoError { .. } => () }
 }
 
-priv fn tart_run_args(vm: str, network: str) -> Vec<str> needs { std.sys.Fs } {
+pub fn tart_run_args(vm: str, network: str) -> Vec<str> needs { std.sys.Fs } {
     let a: Vec<str> = [tart_path(), "run", "--no-graphics", "--no-audio", "--no-clipboard", "--no-usb-accessories"]
     if network == "softnet" {
         a.push("--net-softnet")
@@ -168,7 +168,7 @@ priv fn tart_run_args(vm: str, network: str) -> Vec<str> needs { std.sys.Fs } {
 
 /// Starts the VM headless. Virtualization.framework sometimes fails a start right after a
 /// clone, so a start that dies within seconds is retried.
-priv fn boot_vm(tag: str, vm: str, network: str, log: str) -> Option<std.sys.IoChild> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn boot_vm(tag: str, vm: str, network: str, log: str) -> Option<std.sys.IoChild> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     for attempt in 1..4 {
         let argv = tart_run_args(vm, network)
         let cmd = std.sys.command(argv[0].clone())
@@ -188,7 +188,7 @@ priv fn boot_vm(tag: str, vm: str, network: str, log: str) -> Option<std.sys.IoC
 }
 
 /// Waits until tart-guest-agent answers inside the VM.
-priv fn wait_for_agent(vm: str, mut tart: std.sys.IoChild) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn wait_for_agent(vm: str, mut tart: std.sys.IoChild) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let deadline = now_secs() + BOOT_TIMEOUT_SECS
     while now_secs() < deadline {
         if run_for([tart_path(), "exec", vm.clone(), "/usr/bin/true"], 20).is_some() { return true }
@@ -218,7 +218,7 @@ priv fn guest_with_input(argv: Vec<str>, input: [u8], secs: u64) -> Option<str> 
 
 /// Installs the guard hook (guest/job-started-hook.sh) and checks its SHA-256 inside the
 /// VM: an empty or altered hook would let every job through, so a mismatch fails.
-priv fn install_guard(root: str, vm: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+pub fn install_guard(root: str, vm: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     let src = "$root/guest/job-started-hook.sh"
     let hook = std.sys.Fs.read(src) catch { std.sys.IoError { .. } => return false }
     if hook.is_empty() { return false }
@@ -264,7 +264,7 @@ pub fn delete_vm(vm: str) -> bool needs { std.sys.Fs, std.sys.Process } {
 }
 
 /// Ends a child: waits up to `secs`, then kills it.
-priv fn reap(move c: std.sys.IoChild, secs: u64) -> i64 needs { std.sys.Process } {
+pub fn reap(move c: std.sys.IoChild, secs: u64) -> i64 needs { std.sys.Process } {
     let done = c.wait_within(secs * 1_000_000_000u64) catch { std.sys.IoError { .. } => .None }
     match done {
         .Some(.Code { code }) => { let _ = c.wait() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }; code.to_i64() }
