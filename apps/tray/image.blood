@@ -5,7 +5,9 @@
 /// Everything that runs in a VM is piped in from guest/; nothing of it runs on the host.
 namespace tray
 
-pub const BASE_IMAGE: str = "ghcr.io/cirruslabs/macos-sequoia-base:latest"
+/// macOS 27. Its Homebrew binaries stall 35 s on every local-name lookup on Tart's NAT
+/// network, not on softnet (tested 2026-12-31): check-guest.sh times such a lookup.
+pub const BASE_IMAGE: str = "ghcr.io/cirruslabs/macos-golden-gate-base:latest"
 pub const STAGING_VM: str = "gh-runner-golden-staging"
 pub const CHECK_VM_PREFIX: str = "ghr-check-"
 priv const PULL_SECS: u64 = 4 * 3600

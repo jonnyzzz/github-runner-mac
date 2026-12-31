@@ -29,6 +29,18 @@ reach() { nc -z -G 3 "$1" "$2" >/dev/null 2>&1 && echo reachable || echo blocked
 echo "[check] host 192.168.64.1:53: $(reach 192.168.64.1 53)  tailscale 100.100.100.100:53: $(reach 100.100.100.100 53)"
 if [[ "$NET_MODE" == softnet && "$(reach 100.100.100.100 53)" == reachable ]]; then fail "softnet does not block 100.64.0.0/10"; fi
 [[ ! -e "$RUNNER_DIR/.runner" && ! -e "$RUNNER_DIR/.credentials" ]] || fail "a runner registration was left in the golden VM"
+# Local-name lookups from a binary built for this macOS (Homebrew's Python): on macOS 27
+# with Tart's NAT network each one stalls 35 s, which breaks test servers (getfqdn()).
+py="$(brew --prefix 2>/dev/null)/bin/python3"
+if [ -x "$py" ]; then
+  secs="$("$py" -c 'import socket, time
+s = time.time()
+try: socket.getaddrinfo(socket.gethostname(), 80); socket.getfqdn()
+except OSError: pass
+print(int(time.time() - s))')"
+  echo "[check] local-name lookup (Homebrew python): ${secs}s"
+  [ "$secs" -lt 5 ] || fail "local-name lookups stall ${secs}s (on macOS 27 this happens with the NAT network: use softnet)"
+fi
 
 # guard CASE EXPECT ACTOR EVENT HEAD_REPO FORK_OK: the hook as the runner starts it.
 guard() {
