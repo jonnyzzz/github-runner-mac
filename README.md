@@ -36,7 +36,8 @@ CLI logged in (`gh auth login`); the app uses gh's token, so it never asks for o
    sudo chown root "$(readlink -f "$(command -v softnet)")" && sudo chmod u+s "$(readlink -f "$(command -v softnet)")"
    ```
 
-2. **Install the app** from the latest release ([Install](#install)).
+2. **Clone this repository and install the app** from the latest release ([Install](#install)).
+   The app uses the checkout for its logs and for the scripts it pipes into VMs.
 3. **VM image > Update image** in its menu builds the VM image: it downloads the macOS 27
    base image (~40 GB) the first time, installs the latest Actions runner and turns SSH off.
 4. **VM image > Check a fresh VM** clones the image as a job would get it and checks it
