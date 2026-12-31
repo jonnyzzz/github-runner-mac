@@ -106,6 +106,8 @@ pub fn menu_from(v: MenuView, when: |i64| -> str) -> Vec<MenuEntry> {
     if v.routed > 0 && v.on && !v.draining {
         m.push(.Title { text: "macOS jobs of ${v.routed} ${if v.routed == 1 { "repository" } else { "repositories" }} come here ($ROUTE_VARIABLE)" })
     }
+    let warn = image_warning(v.image.os)
+    if !warn.is_empty() { m.push(.Title { text: "⚠️ $warn" }) }
     if !v.slots.is_empty() || v.on { m.push(.Sep) }
     for sl in v.slots {
         let repo = short_repo(sl.repo)
@@ -136,6 +138,7 @@ pub fn menu_from(v: MenuView, when: |i64| -> str) -> Vec<MenuEntry> {
     m.push(.Sub { text: "VM image" })
     let of = if v.image.os.is_empty() { "" } else { " of ${v.image.os}" }
     m.push(.Title { text: "Each job gets a fresh clone$of: ${s.vm_cpu} CPU, ${s.vm_memory_gb} GB RAM, ${s.vm_disk_gb} GB disk, ${s.network}" })
+    if v.image.os.is_empty() { m.push(.Title { text: "Its macOS is not known yet: Check a fresh VM tells" }) }
     let im = v.image
     if !im.busy.is_empty() {
         let doing = match im.busy { "check" => "Checking a fresh VM", "rebuild" => "Rebuilding the image from the base image", _ => "Updating the image" }
@@ -277,7 +280,7 @@ test "menu: a running build links to its job; recent builds in a submenu" {
         settings: Settings { repos: ["a/r1", "a/r2"] },
         slots: [SlotLine { repo: "a/r1", state: "running", job: "build", since: 100, url: "https://github.com/a/r1/actions/runs/1/job/2" }],
         builds: [Build { started: 0, finished: 65, repo: "a/r2", result: "Failed", url: "https://github.com/a/r2/actions/runs/3", workflow: "CI", job: "test" }],
-        image: ImageView { busy: "", since: 0, ok: true, result: "Check of a fresh VM passed", at: 7 },
+        image: ImageView { busy: "", since: 0, ok: true, result: "Check of a fresh VM passed", at: 7, os: "macOS 15.7.7" },
         routed: 2,
         now: 3825,
     }
@@ -288,7 +291,8 @@ test "menu: a running build links to its job; recent builds in a submenu" {
     assert text.contains("action\t1\tStop runner…\n")
     assert short_job("cli (self-hosted, macOS, ARM64, tart, aarch64-apple-darwin, macos-arm64, bazel-bin/cli/redvig, ./...)") == "cli (aarch64-apple-darwin, macos-arm64, …)"
     assert short_job("build") == "build" && short_job("test (macOS, tart)") == "test"
-    assert text.contains("submenu\tVM image\ntitle\tEach job gets a fresh clone: 4 CPU, 16 GB RAM, 120 GB disk, softnet\ntitle\t✅ T7  Check of a fresh VM passed\nsep\naction\t13\tCheck a fresh VM\n")
+    assert !text.contains("⚠️")
+    assert text.contains("submenu\tVM image\ntitle\tEach job gets a fresh clone of macOS 15.7.7: 4 CPU, 16 GB RAM, 120 GB disk, softnet\ntitle\t✅ T7  Check of a fresh VM passed\nsep\naction\t13\tCheck a fresh VM\n")
     assert text.ends_with("sep\naction\t1\tStop runner…\naction\t5\tSettings…\nsep\naction\t6\tOpen journal\naction\t4\tOpen logs folder\nsep\naction\t3\tStart at login\naction\t9\tQuit Runner Octopus\n")
     assert badge_from(v) == "gr"
 }
@@ -302,4 +306,7 @@ test "menu: off, with the reason; badge off" {
     assert text.contains("title\tUpdating the image… 1m 10s\nsep\ntitle\tCheck a fresh VM\n")
     let idle = MenuView { on: true, quitting: false, draining: false, error: "", settings: Settings { vm_count: 1 }, slots: [], builds: [], image: ImageView { busy: "", since: 0, ok: false, result: "", at: 0 }, now: 0 }
     assert badge_from(idle) == "i"
+    assert menu_text(menu_from(idle, { t => "" })).contains("title\tIts macOS is not known yet: Check a fresh VM tells\n")
+    let old = MenuView { on: true, quitting: false, draining: false, error: "", settings: Settings { vm_count: 1 }, slots: [], builds: [], image: ImageView { busy: "", since: 0, ok: true, result: "", at: 0, os: "macOS 27.3" }, now: 0 }
+    assert menu_text(menu_from(old, { t => "" })).starts_with("title\tRunner on · 0 repositories · 1 VM\ntitle\t⚠️ Jobs get macOS 27.3: local-name lookups stall 35 s. VM image > Rebuild from the base image\n")
 }

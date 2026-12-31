@@ -124,9 +124,24 @@ pub fn prepare_golden(rebuild: bool, log: str) -> str needs { std.sys.Env, std.s
     if vm_exists(GOLDEN_VM) && !run_logged([tart.clone(), "delete", GOLDEN_VM], log, 120) { remove_vm(STAGING_VM); return "could not delete the old golden VM" }
     if !run_logged([tart, "rename", STAGING_VM, GOLDEN_VM], log, 60) { return "could not rename $STAGING_VM to $GOLDEN_VM" }
     journal("image", "Golden VM $GOLDEN_VM is ready (from $source)")
-    // Its macOS is known again after the next check.
-    remove_file("${logs_dir()}/image.os")
+    remember_os(log)
     ""
+}
+
+/// Records the image's macOS for the menu, from this task's guest output.
+priv fn remember_os(log: str) needs { std.sys.Env, std.sys.Fs } {
+    let os = guest_os(read_or_empty(log))
+    if os.is_empty() { remove_file("${logs_dir()}/image.os"); return }
+    let _ = std.sys.write_text("${logs_dir()}/image.os", "$os\n") catch { std.sys.IoError { .. } => () }
+}
+
+/// When the image's macOS makes jobs suffer, what to do about it; "" when it is fine.
+/// macOS 27 holds every local-name lookup 35 s (Local Network Privacy, see BASE_IMAGE).
+pub fn image_warning(os: str) -> str {
+    let v = os.split(" ").get_cloned(1) ?? ""
+    let major = std.num.parse_i64(v.split(".").get_cloned(0) ?? "") ?? 0
+    if major < 27 { return "" }
+    "Jobs get $os: local-name lookups stall 35 s. VM image > Rebuild from the base image"
 }
 
 /// Clones the golden VM as a job would get it and checks it from inside
@@ -159,17 +174,23 @@ pub fn check_vm(log: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Proces
         if !m.is_empty() { return m }
         journal("image", "Guard denied ${c.2}, and the VM powered off")
     }
-    let os = guest_os(read_or_empty(log))
-    if !os.is_empty() { let _ = std.sys.write_text("${logs_dir()}/image.os", "$os\n") catch { std.sys.IoError { .. } => () } }
+    remember_os(log)
     ""
 }
 
-/// "macOS 27.3" from the last "[check] guest: macOS 27.3 arm64, …" line of a check, or "".
+/// "macOS 27.3" from the last guest line naming it, or "": a check's
+/// "[check] guest: macOS 27.3 arm64, …" or a refresh's "[guest] macOS 15.7.7 on arm64".
 pub fn guest_os(log: str) -> str {
     let found = ""
     for line in log.lines() {
-        let p = line.split_once("[check] guest: ") catch { std.NotFound { .. } => continue }
-        let w = p.after.split(" ")
+        let after = if line.contains("[check] guest: ") {
+            let p = line.split_once("[check] guest: ") catch { std.NotFound { .. } => continue }
+            p.after.clone()
+        } else {
+            let p = line.split_once("[guest] macOS ") catch { std.NotFound { .. } => continue }
+            "macOS ${p.after}"
+        }
+        let w = after.split(" ")
         found = "${w.get_cloned(0) ?? ""} ${w.get_cloned(1) ?? ""}".trim()
     }
     found
@@ -249,4 +270,10 @@ pub fn image_view(logs: str) -> ImageView needs { std.sys.Fs, std.sys.Process } 
 test "the macOS of the image, from the check's log" {
     assert guest_os("x\n[check] guest: macOS 15.7.7 arm64, model VirtualMac2,1\n[check] guest: macOS 27.3 arm64, model VirtualMac2,1\n") == "macOS 27.3"
     assert guest_os("[image] nothing checked\n") == ""
+    assert guest_os("[guest] macOS 27.3 on arm64\n[guest] actions runner: installed=2.339.1\n[guest] macOS 15.7.7 on arm64\n") == "macOS 15.7.7"
+}
+
+test "only macOS 27 and later get a warning" {
+    assert image_warning("macOS 15.7.7") == "" && image_warning("") == ""
+    assert image_warning("macOS 27.3") == "Jobs get macOS 27.3: local-name lookups stall 35 s. VM image > Rebuild from the base image"
 }

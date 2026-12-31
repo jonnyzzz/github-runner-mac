@@ -292,9 +292,16 @@ For development, `bin/dev-vm.sh start` boots a persistent dev VM with Blood, and
 |---|---|
 | What is it doing | The menu; *Open journal*; `runner-octopus --menu` prints the menu |
 | Change repositories, users or VMs | Settings… (applied once running jobs finish) |
-| Update the golden image (new runner) | VM image > Update image (*Rebuild from the base image* pulls it again, and applies a new disk size) |
+| Update the golden image (new runner) | VM image > Update image. It keeps the image's macOS: only *Rebuild from the base image* takes a new `BASE_IMAGE` (and a new disk size) |
+| Which macOS do jobs get | VM image submenu: "Each job gets a fresh clone of macOS …", learned by every update, rebuild and check |
 | Check the VM lifecycle and the guard | VM image > Check a fresh VM (steps in the journal, details in `logs/image.log`) |
 | Check the repositories' approval policy | The journal: the dispatcher sets it on start, and logs which repositories it verified ("Fork PRs served") |
+
+**If your image is macOS 27, rebuild it.** Between the macOS 27 switch (commit `d9b1c91`) and
+v0.3.0, `main` built job images from macOS 27, whose local-name lookups stall 35 s (see
+[Known differences](#known-differences-from-github-hosted-macos-runners)). *Update image* keeps
+such an image on macOS 27. Use *VM image > Rebuild from the base image…* to go to macOS 15.
+The menu warns when jobs get macOS 27, and *Check a fresh VM* fails on it.
 
 At most 2 macOS VMs can run on one Mac, and that includes a running dev VM, which the
 dispatcher counts.
